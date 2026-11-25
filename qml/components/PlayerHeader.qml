@@ -45,12 +45,12 @@ Item {
   property string headerArtistArtUrl: ""
 
   // Faces whose content reaches under the floating header (artwork faces,
-  // collections, queue, top tracks, releases) get glass buttons that sample
-  // the page. Lists, search and login start their content below the header,
-  // so there is nothing to blur and the flat surface is enough.
+  // collections, search, discover, queue, top tracks, releases) get glass
+  // buttons that sample the page. Collection lists and login start their
+  // content below the header, so there is nothing to blur and the flat
+  // surface is enough.
   readonly property bool glassButtons: root.blurSource !== null
     && root.currentFace !== "collectionList"
-    && root.currentFace !== "search"
     && root.currentFace !== "login"
   // The buttons sit on two surfaces. Over artwork they are the theme
   // background; over flat pages they match the now-playing footer's action

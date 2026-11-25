@@ -20,6 +20,9 @@ Item {
   property string fontFamily: Style.font.menuFamily
   property real bottomInset: 0
   property string searchQuery: ""
+  // Height of the floating PlayerHeader overlay. Content starts below it and
+  // scrolls underneath its frosted-glass back button and search bar.
+  readonly property int topBarHeight: 52
 
   signal trackSelected(var track)
   signal currentTrackClicked()
@@ -391,7 +394,7 @@ Item {
   }
 
   function firstVisibleIndex() {
-    var viewTop = searchFlickable.contentY
+    var viewTop = searchFlickable.contentY + root.topBarHeight
     if (root.searchQuery === "") {
       var count = root.preSearchMap.entries.length
       if (count === 0) return -1
@@ -573,20 +576,22 @@ Item {
   function ensureCursorVisible() {
     var item = root.searchQuery === ""
       ? root.preSearchDelegate(root.cursorIndex)
-      : (root.cursorIndex >= 1 ? resultRepeater.itemAt(root.cursorIndex - 1) : null)
+      : (root.cursorIndex === 0
+        ? filterPills
+        : (root.cursorIndex >= 1 ? resultRepeater.itemAt(root.cursorIndex - 1) : null))
     if (!item) return
     var top = item.mapToItem(searchFlickable.contentItem, 0, 0).y
     var bottom = top + item.height
-    var viewTop = searchFlickable.contentY
+    var viewTop = searchFlickable.contentY + root.topBarHeight
     // Keep the row above the collapsed player docked at the bottom.
-    var viewHeight = Math.max(0, searchFlickable.height - root.bottomInset)
+    var viewBottom = searchFlickable.contentY + searchFlickable.height - root.bottomInset
     var margin = Style.space(8)
-    var target = viewTop
-    if (top - margin < viewTop) target = top - margin
-    else if (bottom + margin > viewTop + viewHeight) target = bottom + margin - viewHeight
+    var target = searchFlickable.contentY
+    if (top - margin < viewTop) target = top - margin - root.topBarHeight
+    else if (bottom + margin > viewBottom) target = bottom + margin - (searchFlickable.height - root.bottomInset)
     var maxY = Math.max(0, searchFlickable.contentHeight - searchFlickable.height)
     target = Math.max(0, Math.min(maxY, target))
-    if (Math.abs(target - viewTop) < 1) return
+    if (Math.abs(target - searchFlickable.contentY) < 1) return
     scrollHandler.reset()
     searchFlickable.contentY = target
   }
@@ -639,67 +644,10 @@ Item {
     if (root.visible && root.searchQuery.trim() === "") root.refreshDiscover()
   }
 
-  // Filter pills pinned below the search bar. "All" is the mixed list. The
-  // row layout grows each pill from its real label width and shares the
-  // leftover space, so padding stays even and the last pill ends flush.
-  RowLayout {
-    id: filterPills
-    anchors.top: parent.top
-    anchors.left: parent.left
-    anchors.right: parent.right
-    anchors.leftMargin: Design.pageGutter
-    anchors.rightMargin: Design.pageGutter
-    anchors.topMargin: 12
-    spacing: 8
-    visible: root.searchQuery !== ""
-
-    Repeater {
-      model: root.filterPillsModel
-
-      Rectangle {
-        id: pill
-        required property var modelData
-        Layout.fillWidth: true
-        Layout.preferredWidth: pillText.implicitWidth + 16
-        Layout.preferredHeight: 30
-        radius: 15
-        readonly property bool hasCursor: root.keyboardNav && root.cursorOnPills && root.filter === pill.modelData.key
-        border.color: hasCursor ? Color.accent : "transparent"
-        border.width: hasCursor ? 1 : 0
-        color: root.filter === pill.modelData.key
-          ? Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.25)
-          : (pillMa.containsMouse ? Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.16) : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.09))
-
-        Text {
-          id: pillText
-          textFormat: Text.PlainText
-          anchors.centerIn: parent
-          text: pill.modelData.label
-          color: root.foreground
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.bodySmall || 12
-          font.weight: Font.DemiBold
-        }
-
-        MouseArea {
-          id: pillMa
-          anchors.fill: parent
-          hoverEnabled: true
-          cursorShape: Qt.PointingHandCursor
-          onClicked: root.filter = pill.modelData.key
-        }
-      }
-    }
-  }
-
   Flickable {
     id: searchFlickable
-    anchors.left: parent.left
-    anchors.right: parent.right
-    anchors.bottom: parent.bottom
-    anchors.top: filterPills.visible ? filterPills.bottom : parent.top
-    anchors.topMargin: filterPills.visible ? 12 : 16
-    contentHeight: Design.scrollContentHeight(contentCol.implicitHeight, searchFlickable.height, root.bottomInset, 24)
+    anchors.fill: parent
+    contentHeight: Design.scrollContentHeight(contentCol.y + contentCol.implicitHeight, searchFlickable.height, root.bottomInset, 24)
     clip: true
     boundsBehavior: Flickable.StopAtBounds
 
@@ -707,12 +655,63 @@ Item {
 
     Column {
       id: contentCol
+      // Start below the floating PlayerHeader and scroll underneath its
+      // frosted-glass back button and search bar.
+      y: root.topBarHeight + (filterPills.visible ? Style.space(12) : Style.space(16))
       // Inset so headings and pills sit on the content line; track and result
       // rows escape it to the panel edges and 3-column cards overhang by their
       // own padding (see Design.pageGutter).
       x: Design.pageGutter
       width: searchFlickable.width - 2 * Design.pageGutter
-      spacing: Style.space(18)
+      spacing: filterPills.visible ? Style.space(12) : Style.space(18)
+
+      // Filter pills below the search bar while a query is active. "All" is
+      // the mixed list. Living inside the Flickable lets results scroll
+      // cleanly beneath the floating glass header with no hard seam.
+      RowLayout {
+        id: filterPills
+        width: parent.width
+        spacing: 8
+        visible: root.searchQuery !== ""
+
+        Repeater {
+          model: root.filterPillsModel
+
+          Rectangle {
+            id: pill
+            required property var modelData
+            Layout.fillWidth: true
+            Layout.preferredWidth: pillText.implicitWidth + 16
+            Layout.preferredHeight: 30
+            radius: 15
+            readonly property bool hasCursor: root.keyboardNav && root.cursorOnPills && root.filter === pill.modelData.key
+            border.color: hasCursor ? Color.accent : "transparent"
+            border.width: hasCursor ? 1 : 0
+            color: root.filter === pill.modelData.key
+              ? Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.25)
+              : (pillMa.containsMouse ? Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.16) : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.09))
+
+            Text {
+              id: pillText
+              textFormat: Text.PlainText
+              anchors.centerIn: parent
+              text: pill.modelData.label
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall || 12
+              font.weight: Font.DemiBold
+            }
+
+            MouseArea {
+              id: pillMa
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.filter = pill.modelData.key
+            }
+          }
+        }
+      }
 
       // Case A: Pre-search view (Recent Searches pills + Discover shelves)
       Column {
@@ -851,7 +850,7 @@ Item {
         Item {
           width: parent.width
           height: root.discoverLoading && root.discoverSections.length === 0
-            ? Math.max(80, searchFlickable.height - y - root.bottomInset - Style.space(24))
+            ? Math.max(80, searchFlickable.height - contentCol.y - y - root.bottomInset - Style.space(24))
             : 0
           visible: height > 0
 
@@ -1355,7 +1354,7 @@ Item {
           width: parent.width
           readonly property bool hasResults: root.resultRows.length > 0
           height: !root.searching ? 0
-            : (hasResults ? 40 : Math.max(40, searchFlickable.height - y - root.bottomInset - Style.space(24)))
+            : (hasResults ? 40 : Math.max(40, searchFlickable.height - contentCol.y - y - root.bottomInset - Style.space(24)))
           visible: root.searching
 
           TidalLogo {

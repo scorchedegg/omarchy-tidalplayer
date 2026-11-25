@@ -981,7 +981,6 @@ Item {
       SearchView {
         id: searchView
         anchors.fill: parent
-        anchors.topMargin: 52
         svc: root.svc
         foreground: root.foreground
         fontFamily: root.fontFamily
