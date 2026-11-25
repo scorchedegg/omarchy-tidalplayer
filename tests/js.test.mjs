@@ -6,7 +6,7 @@ const formatCode = fs.readFileSync(new URL('../qml/lib/Format.js', import.meta.u
   .replace('.pragma library', '');
 
 const scope = {};
-new Function('exports', formatCode + '; exports.formatDuration = formatDuration; exports.parseLrc = parseLrc; exports.sameArtwork = sameArtwork; exports.trackRadioLabel = trackRadioLabel; exports.releaseBucket = releaseBucket; exports.filterReleases = filterReleases; exports.releaseFilterOptions = releaseFilterOptions; exports.emptyReleaseFilters = emptyReleaseFilters; exports.releaseSubtitle = releaseSubtitle; exports.isTrackAvailable = isTrackAvailable; exports.playableTracks = playableTracks;')(scope);
+new Function('exports', formatCode + '; exports.formatDuration = formatDuration; exports.parseLrc = parseLrc; exports.sameArtwork = sameArtwork; exports.trackRadioLabel = trackRadioLabel; exports.releaseBucket = releaseBucket; exports.filterReleases = filterReleases; exports.releaseFilterOptions = releaseFilterOptions; exports.emptyReleaseFilters = emptyReleaseFilters; exports.releaseSubtitle = releaseSubtitle; exports.isTrackAvailable = isTrackAvailable; exports.playableTracks = playableTracks; exports.filterTracks = filterTracks;')(scope);
 
 const searchCode = fs.readFileSync(new URL('../qml/lib/Search.js', import.meta.url), 'utf8')
   .replace('.pragma library', '');
@@ -78,6 +78,22 @@ test('isTrackAvailable and playableTracks filter unavailable tracks and remap st
 
   const allDead = scope.playableTracks([{ id: 'x', available: false }], 0);
   assert.deepStrictEqual(allDead, { tracks: [], index: 0 });
+});
+
+test('filterTracks matches title, artist, artists array, and album case-insensitively', () => {
+  const list = [
+    { id: '1', title: 'The Seed', artist: 'AURORA', album: 'A Different Kind of Human' },
+    { id: '2', title: 'Get Lucky', artist: 'Daft Punk', album: 'Random Access Memories', artists: [{ name: 'Daft Punk' }, { name: 'Pharrell Williams' }] },
+    { id: '3', title: 'Reckoner', artist: 'Radiohead', album: 'In Rainbows' }
+  ];
+  assert.strictEqual(scope.filterTracks(list, ''), list);
+  assert.strictEqual(scope.filterTracks(list, '   '), list);
+  assert.deepStrictEqual(scope.filterTracks(list, 'seed').map((t) => t.id), ['1']);
+  assert.deepStrictEqual(scope.filterTracks(list, '  RADIOHEAD ').map((t) => t.id), ['3']);
+  assert.deepStrictEqual(scope.filterTracks(list, 'pharrell').map((t) => t.id), ['2']);
+  assert.deepStrictEqual(scope.filterTracks(list, 'rainbows').map((t) => t.id), ['3']);
+  assert.deepStrictEqual(scope.filterTracks(list, 'nomatch'), []);
+  assert.deepStrictEqual(scope.filterTracks(null, 'seed'), []);
 });
 
 test('trackRadioLabel reads as "Song - Artist"', () => {

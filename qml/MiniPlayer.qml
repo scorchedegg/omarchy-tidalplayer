@@ -84,6 +84,7 @@ Item {
       if (!root || !root.alive || !root.panelOpen) return
       if (root.currentFace === "search") header.focusSearch()
       else if (root.currentFace === "collectionList") colListView.focusFilter()
+      else if (root.currentFace === "playlist" && playlistView.isFavorites) playlistView.focusFilter()
       else root.focusKeyboard()
     })
   }
@@ -113,6 +114,8 @@ Item {
     if (!keyCatcher || !keyCatcher.enabled || !keyCatcher.visible) return
     Qt.callLater(function() {
       if (!root || !root.alive || !root.panelOpen) return
+      var cur = root.activeFocusItem
+      if (cur && cur !== keyCatcher && cur.visible !== false) return
       if (keyCatcher && keyCatcher.enabled && keyCatcher.visible && !keyCatcher.activeFocus) keyCatcher.forceActiveFocus()
     })
   }
@@ -172,7 +175,7 @@ Item {
     else if (face === "collectionList") { colListView.scrollToTop(); colListView.resetCursor() }
     else if (face === "search") { searchView.scrollToTop(); searchView.resetCursor() }
     else if (face === "queue") { queueView.prepareFreshEntry(); queueView.resetCursor() }
-    else if (face === "playlist") { playlistView.scrollToTop(); playlistView.resetCursor() }
+    else if (face === "playlist") { playlistView.clearFilter(); playlistView.scrollToTop(); playlistView.resetCursor() }
     else if (face === "artist") { artistView.scrollToTop(); artistView.resetCursor() }
     else if (face === "topTracks") { topTracksView.scrollToTop(); topTracksView.resetCursor() }
     else if (face === "releases") { releasesView.scrollToTop(); releasesView.resetFilter() }
@@ -286,6 +289,9 @@ Item {
     if (face === "collectionList" && prevFace === "collectionList") {
       Qt.callLater(function() { if (root && root.alive && colListView) colListView.focusFilter() })
     }
+    if (face === "playlist" && prevFace === "playlist" && (root.playlistParams.itemType === "favorites" || root.playlistParams.playlistId === "favorites")) {
+      Qt.callLater(function() { if (root && root.alive && playlistView) playlistView.focusFilter() })
+    }
   }
 
   // Restore a stored {face, params} entry without touching the target view's
@@ -303,6 +309,9 @@ Item {
     if (entry.face === "search") header.showSearchNow()
     if (entry.face === "collectionList" && prevFace === "collectionList") {
       Qt.callLater(function() { if (root && root.alive && colListView) colListView.focusFilter() })
+    }
+    if (entry.face === "playlist" && prevFace === "playlist" && (root.playlistParams.itemType === "favorites" || root.playlistParams.playlistId === "favorites")) {
+      Qt.callLater(function() { if (root && root.alive && playlistView) playlistView.focusFilter() })
     }
   }
 
@@ -354,6 +363,9 @@ Item {
     if (face === "search") header.animateSearchIn()
     if (face === "collectionList" && prevFace === "collectionList") {
       Qt.callLater(function() { if (root && root.alive && colListView) colListView.focusFilter() })
+    }
+    if (face === "playlist" && prevFace === "playlist" && (root.playlistParams.itemType === "favorites" || root.playlistParams.playlistId === "favorites")) {
+      Qt.callLater(function() { if (root && root.alive && playlistView) playlistView.focusFilter() })
     }
   }
 
@@ -616,6 +628,8 @@ Item {
     }
     if (root.currentFace === "collectionList") {
       Qt.callLater(function() { if (root && root.alive && colListView) colListView.focusFilter() })
+    } else if (root.currentFace === "playlist" && (root.playlistParams.itemType === "favorites" || root.playlistParams.playlistId === "favorites")) {
+      Qt.callLater(function() { if (root && root.alive && playlistView) playlistView.focusFilter() })
     } else if (root.currentFace !== "search") {
       // Mouse navigation does not move focus, so a stale editor from the
       // previous face could keep (and swallow) the keyboard. Seat it on the
@@ -1000,7 +1014,7 @@ Item {
         artUrl: root.playlistParams.artUrl || ""
 
         opacity: root.currentFace === "playlist" ? 1.0 : 0.0
-        visible: opacity > 0.01
+        visible: opacity > 0.01 || root.currentFace === "playlist"
 
         Behavior on opacity { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
 
@@ -1016,6 +1030,11 @@ Item {
         onMenuRequested: root.openEntityMenu("playlist")
         onCloseRequested: root.popFace()
         onKeyboardRequested: root.focusKeyboard()
+        onFilterFocusRequested: playlistView.focusFilter()
+        onFilterDownRequested: {
+          root.focusKeyboard()
+          playlistView.moveCursor(0, 1, false)
+        }
         // Leaving edit mode hands the keyboard back to the catcher: the field
         // that just went away cannot. Gated on the playlist face — the
         // cross-fade cancels an edit up to 220 ms after a face change, and

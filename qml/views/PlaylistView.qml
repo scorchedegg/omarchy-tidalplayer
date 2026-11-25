@@ -60,7 +60,38 @@ Item {
   property string artUrl: ""
 
   property var tracks: []
+  readonly property bool isFavorites: root.itemType === "favorites" || root.playlistId === "favorites"
+  property string filterText: ""
+  readonly property bool filterActive: root.isFavorites && root.filterText.trim() !== ""
+  readonly property var displayTracks: root.filterActive ? Format.filterTracks(root.tracks, root.filterText) : root.tracks
   property var albumData: null
+
+  onFilterTextChanged: {
+    root.resetCursor()
+    if (root.visible && root.isFavorites && playlistFlickable) {
+      scrollHandler.reset()
+      playlistFlickable.positionViewAtBeginning()
+      Qt.callLater(function() {
+        if (!root || !root.alive || !root.visible || !playlistFlickable) return
+        scrollHandler.reset()
+        playlistFlickable.positionViewAtBeginning()
+      })
+    }
+  }
+
+  function clearFilter() {
+    root.filterText = ""
+    if (filterInput && filterInput.text !== "") filterInput.text = ""
+  }
+
+  function focusFilter() {
+    if (!root.isFavorites) return
+    if (playlistFlickable) {
+      scrollHandler.reset()
+      playlistFlickable.positionViewAtBeginning()
+    }
+    if (filterInput) filterInput.forceActiveFocus()
+  }
   property string resolvedAlbumId: ""
   property int requestGeneration: 0
   property bool loading: false
@@ -165,6 +196,10 @@ Item {
       if (releaseType === "SINGLE") return "Single"
       if (releaseType === "" && root.tracks.length === 1) return "Single"
     }
+    if (root.filterActive) {
+      return root.displayTracks.length + " of " + root.tracks.length
+        + (root.tracks.length === 1 ? " track" : " tracks")
+    }
     return root.tracks.length + (root.tracks.length === 1 ? " track" : " tracks")
   }
   readonly property string albumReleaseLine: {
@@ -241,6 +276,8 @@ Item {
   // Ask MiniPlayer to seat the keyboard on its catcher (row picks in edit
   // mode; a field has just released focus).
   signal keyboardRequested()
+  signal filterFocusRequested()
+  signal filterDownRequested()
 
   Timer {
     id: loadTimer
@@ -420,8 +457,17 @@ Item {
     root.pendingPlay = null
     if (!pending) return
     if (pending.index >= 0) {
-      var wasCurrent = root.isCurrentTrack(root.tracks[pending.index])
-      root.playTrack(pending.index)
+      var list = root.displayTracks
+      var idx = pending.index
+      if (pending.trackId) {
+        idx = -1
+        for (var i = 0; i < list.length; i++) {
+          if (String(list[i].id || "") === pending.trackId) { idx = i; break }
+        }
+      }
+      if (idx < 0 || idx >= list.length) return
+      var wasCurrent = root.isCurrentTrack(list[idx])
+      root.playTrack(idx)
       if (pending.openNowPlaying && !wasCurrent) root.currentTrackClicked()
     } else {
       root.playAll(pending.shuffle)
@@ -829,12 +875,13 @@ Item {
   }
 
   function playAll(shuffle) {
-    if (!root.svc || root.tracks.length === 0) return
+    var list = root.displayTracks
+    if (!root.svc || list.length === 0) return
     if (root.nextTrackOffset >= 0 || root.loadingMore) {
-      root.pendingPlay = { shuffle: shuffle, index: -1 }
+      root.pendingPlay = { shuffle: shuffle, index: -1, trackId: "" }
       return
     }
-    var playable = Format.playableTracks(root.tracks, 0).tracks
+    var playable = Format.playableTracks(list, 0).tracks
     if (playable.length === 0) return
     var ctxObj = { type: root.itemType, id: root.playlistId || root.resolvedAlbumId, title: root.playbackContextTitle, recentTitle: root.displayTitle, subtitle: root.recentContextSubtitle, artUrl: root.displayArtUrl, own: root.canManage }
     if (shuffle) {
@@ -854,35 +901,47 @@ Item {
   }
 
   function playTrack(index) {
-    if (!root.svc || index < 0 || index >= root.tracks.length) return
-    var track = root.tracks[index]
+    var list = root.displayTracks
+    if (!root.svc || index < 0 || index >= list.length) return
+    var track = list[index]
     if (!Format.isTrackAvailable(track)) return
     if (root.isCurrentTrack(track)) {
       root.currentTrackClicked()
       return
     }
     if (root.nextTrackOffset >= 0 || root.loadingMore) {
-      var openNowPlaying = Boolean(root.pendingPlay && root.pendingPlay.index === index)
-      root.pendingPlay = { shuffle: false, index: index, openNowPlaying: openNowPlaying }
+      var tid = String(track.id || "")
+      var openNowPlaying = Boolean(root.pendingPlay && root.pendingPlay.trackId === tid)
+      root.pendingPlay = { shuffle: false, index: index, trackId: tid, openNowPlaying: openNowPlaying }
       return
     }
     var ctxObj = { type: root.itemType, id: root.playlistId || root.resolvedAlbumId, title: root.playbackContextTitle, recentTitle: root.displayTitle, subtitle: root.recentContextSubtitle, artUrl: root.displayArtUrl, own: root.canManage }
-    root.svc.playContext(root.tracks, index, ctxObj)
+    root.svc.playContext(list, index, ctxObj)
     root.trackSelected(track, index)
   }
 
   function firstVisibleIndex() {
-    if (root.tracks.length === 0) return -1
+    var list = root.displayTracks
+    if (list.length === 0) return -1
     var stride = root.rowHeight + root.rowSpacing
     // ListView rows start at content y = 0; the header sits above at the
     // negative origin. Pick the row under the floating top bar, or the first
     // row while the header is still on screen.
     var viewTop = playlistFlickable.contentY + root.topBarHeight
-    return Math.max(0, Math.min(root.tracks.length - 1, Math.floor(Math.max(0, viewTop) / stride)))
+    return Math.max(0, Math.min(list.length - 1, Math.floor(Math.max(0, viewTop) / stride)))
   }
 
   function moveCursor(dx, dy, shift) {
-    if (dy === 0 || root.tracks.length === 0) return
+    if (dy === 0) return
+    // Up from the top of the Tracks list hands focus back to the filter field.
+    if (dy < 0 && root.isFavorites && (root.cursorIndex < 0 || root.cursorIndex === 0)) {
+      root.cursorIndex = -1
+      root.keyboardNav = false
+      root.filterFocusRequested()
+      return
+    }
+    var list = root.displayTracks
+    if (list.length === 0) return
     // Shift+arrows carry the cursor row along, in edit mode only: the move is
     // local like the drag, and Save compiles it into the plan.
     if (shift === true && root.editMode && root.canManage) {
@@ -913,7 +972,7 @@ Item {
       root.focusDescriptionField()
       return
     }
-    root.cursorIndex = Math.max(0, Math.min(root.tracks.length - 1, root.cursorIndex + dy))
+    root.cursorIndex = Math.max(0, Math.min(list.length - 1, root.cursorIndex + dy))
     root.ensureCursorVisible()
   }
 
@@ -958,25 +1017,28 @@ Item {
   }
 
   function pageCursor(direction) {
-    if (root.tracks.length === 0) return
+    var list = root.displayTracks
+    if (list.length === 0) return
     root.beginKeyboardNav()
     var rows = Math.max(1, Math.floor((playlistFlickable.height - root.topBarHeight - root.bottomInset) / (root.rowHeight + root.rowSpacing)) - 1)
     if (root.cursorIndex < 0) root.cursorIndex = root.firstVisibleIndex()
-    else root.cursorIndex = Math.max(0, Math.min(root.tracks.length - 1, root.cursorIndex + direction * rows))
+    else root.cursorIndex = Math.max(0, Math.min(list.length - 1, root.cursorIndex + direction * rows))
     root.ensureCursorVisible()
   }
 
   function homeEndCursor(toEnd) {
-    if (root.tracks.length === 0) return
+    var list = root.displayTracks
+    if (list.length === 0) return
     root.beginKeyboardNav()
-    root.cursorIndex = toEnd ? root.tracks.length - 1 : 0
+    root.cursorIndex = toEnd ? list.length - 1 : 0
     root.ensureCursorVisible()
   }
 
   function activateCursor(shift) {
     // Rows do not play while the page is being edited.
     if (root.editMode) return
-    if (root.cursorIndex < 0 || root.cursorIndex >= root.tracks.length) {
+    var list = root.displayTracks
+    if (root.cursorIndex < 0 || root.cursorIndex >= list.length) {
       // No selection: Enter plays the page, Shift+Enter shuffles it.
       root.playAll(shift)
       return
@@ -1134,11 +1196,13 @@ Item {
   }
 
   onPlaylistIdChanged: {
+    root.clearFilter()
     root.resolvedAlbumId = ""
     root.albumData = null
     root.scheduleLoad()
   }
   onItemTypeChanged: {
+    root.clearFilter()
     root.resolvedAlbumId = ""
     root.albumData = null
     root.scheduleLoad()
@@ -1153,17 +1217,20 @@ Item {
     if (root.svc && visible) root.scheduleLoad()
   }
   onVisibleChanged: {
-    // Leaving the page abandons an inline edit; nothing half-typed or
-    // locally reordered survives the round trip.
+    // Leaving the page abandons an inline edit and clears the tracks filter.
     if (!visible) {
       root.cancelEdit()
+      root.clearFilter()
       return
+    }
+    if (root.isFavorites && root.enabled) {
+      Qt.callLater(function() { if (root && root.alive && root.visible && root.isFavorites) root.focusFilter() })
     }
     if (!root.svc) return
     // Favourites are mutated from the now-playing heart, so the cached rows
     // can go stale while the page is off screen. Reload only when a toggle
     // happened since they were loaded; otherwise re-entry is instant.
-    if (root.itemType === "favorites" || root.playlistId === "favorites") {
+    if (root.isFavorites) {
       if (root.tracks.length === 0
           || root.loadedFavoritesRevision !== root.svc.favoritesRevision) {
         root.scheduleLoad()
@@ -1177,23 +1244,34 @@ Item {
       root.scheduleLoad()
     }
   }
+  onEnabledChanged: {
+    if (enabled && visible && root.isFavorites) {
+      Qt.callLater(function() { if (root && root.alive && root.visible && root.isFavorites) root.focusFilter() })
+    }
+  }
   // And drop/add a row live if the heart is toggled while this page is open.
   property int favoritesRevision: root.svc ? root.svc.favoritesRevision : 0
   onFavoritesRevisionChanged: {
-    if (root.visible && (root.itemType === "favorites" || root.playlistId === "favorites")) {
+    if (root.visible && root.isFavorites) {
       root.scheduleLoad()
     }
   }
   Component.onCompleted: {
-    if (root.visible) root.scheduleLoad()
+    if (root.visible) {
+      root.scheduleLoad()
+      if (root.isFavorites) {
+        Qt.callLater(function() { if (root && root.alive && root.visible && root.isFavorites) root.focusFilter() })
+      }
+    }
     if (root.svc) root.svc.warmShareArt("view", root.displayArtUrl)
   }
 
   // Calculate total duration
   readonly property real totalSeconds: {
+    var list = root.displayTracks
     var total = 0
-    for (var i = 0; i < tracks.length; i++) {
-      if (tracks[i].duration) total += tracks[i].duration
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].duration) total += list[i].duration
     }
     return total
   }
@@ -1278,7 +1356,7 @@ Item {
     clip: true
     boundsBehavior: Flickable.StopAtBounds
     spacing: 0
-    model: root.tracks
+    model: root.displayTracks
     cacheBuffer: Style.space(320)
 
     SmoothScrollHandler { id: scrollHandler }
@@ -1298,6 +1376,7 @@ Item {
 
       // Focus targets for the keyboard chain; the field ids live in this
       // header's scope, so the entry points do too.
+      readonly property real filterSlotY: filterSlot.y
       function focusTitle() { editNameInput.forceActiveFocus() }
       function focusDescription() { editDescriptionInput.forceActiveFocus() }
       function setEditFields(name, description) {
@@ -1698,6 +1777,16 @@ Item {
           }
         }
 
+        // Layout slot for the Tracks filter bar. The real filter bar lives as
+        // a sibling outside the ListView so model updates while typing never
+        // let ListView's FocusScope steal activeFocus away from the TextInput.
+        Item {
+          id: filterSlot
+          width: parent.width
+          height: 36
+          visible: root.isFavorites
+        }
+
         // Loading indicator, filling the blank area under the page header.
         Item {
           width: parent.width
@@ -1717,8 +1806,10 @@ Item {
         Text {
           textFormat: Text.PlainText
           width: parent.width
-          visible: !root.loading && root.tracks.length === 0
-          text: root.itemType === "favorites" ? "No saved tracks yet" : "No tracks"
+          visible: !root.loading && root.displayTracks.length === 0
+          text: root.filterActive
+            ? "No matching tracks"
+            : (root.isFavorites ? "No saved tracks yet" : "No tracks")
           color: root.foreground
           opacity: 0.55
           font.family: root.fontFamily
@@ -2080,6 +2171,98 @@ Item {
           horizontalAlignment: Text.AlignHCenter
           wrapMode: Text.WordWrap
           topPadding: Style.space(4)
+        }
+      }
+    }
+  }
+
+  // Tracks filter bar, placed as a sibling outside ListView's FocusScope so
+  // model updates on each keystroke never steal activeFocus from filterInput.
+  // Tracks the header's filterSlot 1:1 as the page scrolls.
+  Rectangle {
+    id: filterBar
+    x: Design.pageGutter
+    y: playlistFlickable.originY - playlistFlickable.contentY
+      + (playlistFlickable.headerItem ? playlistFlickable.headerItem.filterSlotY : 0)
+    width: root.width - 2 * Design.pageGutter
+    height: 36
+    radius: 6
+    visible: root.isFavorites
+    color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.08)
+
+    MouseArea {
+      anchors.fill: parent
+      cursorShape: Qt.IBeamCursor
+      onClicked: filterInput.forceActiveFocus()
+    }
+
+    RowLayout {
+      anchors.fill: parent
+      anchors.leftMargin: 10
+      anchors.rightMargin: 10
+      spacing: 8
+
+      SvgIcon {
+        size: 16
+        color: root.foreground
+        opacity: 0.5
+        source: Qt.resolvedUrl("../../assets/icons/search.svg")
+      }
+
+      TextInput {
+        id: filterInput
+        Layout.fillWidth: true
+        Layout.alignment: Qt.AlignVCenter
+        verticalAlignment: TextInput.AlignVCenter
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body || 13
+        clip: true
+        selectByMouse: true
+        activeFocusOnPress: true
+        onTextChanged: root.filterText = text
+
+        Keys.onDownPressed: function(event) {
+          root.filterDownRequested()
+          event.accepted = true
+        }
+
+        Text {
+          textFormat: Text.PlainText
+          anchors.fill: parent
+          verticalAlignment: Text.AlignVCenter
+          text: "Filter tracks..."
+          color: root.foreground
+          opacity: 0.4
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body || 13
+          visible: !filterInput.text && !filterInput.inputMethodComposing
+        }
+      }
+
+      // Clear button
+      Rectangle {
+        width: 20
+        height: 20
+        radius: 10
+        color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.12)
+        visible: filterInput.text.length > 0
+
+        Text {
+          textFormat: Text.PlainText
+          anchors.centerIn: parent
+          text: "×"
+          color: root.foreground
+          font.pixelSize: 14
+        }
+
+        MouseArea {
+          anchors.fill: parent
+          cursorShape: Qt.PointingHandCursor
+          onClicked: {
+            root.clearFilter()
+            filterInput.forceActiveFocus()
+          }
         }
       }
     }

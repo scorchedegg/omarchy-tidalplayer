@@ -195,3 +195,26 @@ function playableTracks(tracks, startIndex) {
     index: mapped >= 0 ? mapped : 0
   };
 }
+
+// Filters a track list by a case-insensitive substring across title, artist,
+// individual artist credits, and album name.
+function filterTracks(tracks, query) {
+  var list = Array.isArray(tracks) ? tracks : [];
+  var term = String(query || "").trim().toLowerCase();
+  if (term === "") return list;
+  return list.filter(function(track) {
+    if (!track) return false;
+    if (String(track.title || "").toLowerCase().indexOf(term) !== -1) return true;
+    if (String(track.artist || "").toLowerCase().indexOf(term) !== -1) return true;
+    if (String(track.album || "").toLowerCase().indexOf(term) !== -1) return true;
+    var artists = track.artists;
+    if (artists && artists.length) {
+      for (var i = 0; i < artists.length; i++) {
+        if (artists[i] && String(artists[i].name || "").toLowerCase().indexOf(term) !== -1) {
+          return true;
+        }
+      }
+    }
+    return false;
+  });
+}
