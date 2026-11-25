@@ -5,11 +5,12 @@ import "../components"
 import "../lib/Design.js" as Design
 import "../lib/Format.js" as Format
 
-// Expanded "View all" page for a Discover section from SearchView.
-// Track sections render as a virtualized ListView with Play/Shuffle pills
-// (mirroring ArtistTopTracksView); album and playlist sections render as a
-// two-column square cover grid (ArtistReleasesView); artists render as a
-// three-column circular grid (CollectionListView).
+// Expanded "View more" page for a Discover section from SearchView.
+// Track sections render as a virtualised ListView with Play/Shuffle pills
+// (mirroring ArtistTopTracksView); album, playlist and artist sections render
+// as a virtualised GridView backed by an incremental ListModel so 100-200 item
+// responses only instantiate visible cells and never rebuild seed cards when
+// the full page lands.
 Item {
   id: root
   layer.enabled: true
@@ -35,13 +36,17 @@ Item {
   property var viewAllPaths: []
   property var seedItems: []
 
-  property var items: []
+  // Track sections bind straight to a plain JS array; grid sections append
+  // into `gridModel` so newly fetched tail items never recreate visible cells.
+  property var trackItems: []
+  property var gridSeenIds: ({})
   property bool loading: false
   property int requestGeneration: 0
 
   readonly property bool isTracks: root.sectionKind === "tracks"
   readonly property bool isArtists: root.sectionKind === "artists"
   readonly property int gridColumns: root.isArtists ? 3 : 2
+  readonly property int itemCount: root.isTracks ? root.trackItems.length : gridModel.count
 
   readonly property real naturalTrackHeight: {
     if (!tracksListView || !tracksListView.headerItem) return 0
@@ -54,12 +59,27 @@ Item {
       ? root.bottomInset + Style.space(16) : 0
   }
 
+  readonly property real naturalGridHeight: {
+    if (!gridView || !gridView.headerItem) return 0
+    var rows = Math.ceil(Math.max(0, gridModel.count) / Math.max(1, root.gridColumns))
+    return gridView.headerItem.height + rows * gridView.cellHeight
+  }
+  readonly property real gridFooterHeight: {
+    if (!gridView) return 0
+    return root.naturalGridHeight > Math.max(0, gridView.height - root.bottomInset)
+      ? root.bottomInset + Style.space(16) : 0
+  }
+
   signal trackSelected(var track, int index)
   signal currentTrackClicked()
   signal playbackStarted()
   signal artistSelected(string id, string name, string artUrl)
   signal albumSelected(string id, string title, string artUrl)
   signal playlistSelected(string id, string title, string artUrl)
+
+  ListModel {
+    id: gridModel
+  }
 
   function toPlainList(value) {
     var out = []
@@ -75,6 +95,41 @@ Item {
     if (kind === "playlists") return root.toPlainList(data.playlists)
     if (kind === "artists") return root.toPlainList(data.artists)
     return []
+  }
+
+  function formatGridEntry(item, kind) {
+    var id = String((item && item.id) || "")
+    var title = String((item && (kind === "artists" ? (item.name || item.title) : item.title)) || "")
+    var artUrl = String((item && item.art_url) || "")
+    var subtitle = ""
+    if (kind === "albums") {
+      var art = String((item && item.artist) || "")
+      var yr = item ? item.year : null
+      subtitle = yr ? (art ? (art + " · " + yr) : String(yr)) : art
+    } else if (kind === "playlists") {
+      var count = item ? item.track_count : null
+      subtitle = (count !== undefined && count !== null && Number(count) > 0)
+        ? (count + (Number(count) === 1 ? " track" : " tracks"))
+        : "Playlist"
+    }
+    return {
+      itemId: id,
+      itemTitle: title,
+      itemSubtitle: subtitle,
+      itemArtUrl: artUrl
+    }
+  }
+
+  function appendGridItems(list, kind) {
+    if (!list || list.length === 0) return
+    var seen = root.gridSeenIds || ({})
+    for (var i = 0; i < list.length; i++) {
+      var entry = root.formatGridEntry(list[i], kind)
+      if (entry.itemId === "" || seen[entry.itemId]) continue
+      seen[entry.itemId] = true
+      gridModel.append(entry)
+    }
+    root.gridSeenIds = seen
   }
 
   Timer {
@@ -96,7 +151,17 @@ Item {
     var paths = root.toPlainList(root.viewAllPaths)
     var seeds = root.toPlainList(root.seedItems)
 
-    root.items = seeds
+    if (requestedKind === "tracks") {
+      gridModel.clear()
+      root.gridSeenIds = ({})
+      root.trackItems = seeds
+    } else {
+      root.trackItems = []
+      gridModel.clear()
+      root.gridSeenIds = ({})
+      root.appendGridItems(seeds, requestedKind)
+    }
+
     if (!root.svc || paths.length === 0) {
       root.loading = false
       return
@@ -111,7 +176,11 @@ Item {
       if (!root || !root.alive || generation !== root.requestGeneration) return
       if (data) {
         var loaded = root.extractItems(data, requestedKind)
-        if (loaded.length > 0) root.items = loaded
+        if (requestedKind === "tracks") {
+          if (loaded.length > 0) root.trackItems = loaded
+        } else {
+          root.appendGridItems(loaded, requestedKind)
+        }
       }
       root.loading = false
     })
@@ -122,7 +191,7 @@ Item {
   onViewAllPathsChanged: root.scheduleLoad()
   onSvcChanged: if (root.svc && root.visible) root.scheduleLoad()
   onVisibleChanged: {
-    if (root.visible && root.svc && root.items.length === 0 && !root.loading && root.viewAllPaths.length > 0) {
+    if (root.visible && root.svc && root.itemCount === 0 && !root.loading && root.viewAllPaths && root.viewAllPaths.length > 0) {
       root.scheduleLoad()
     }
   }
@@ -132,7 +201,7 @@ Item {
     tracksScrollHandler.reset()
     gridScrollHandler.reset()
     if (tracksListView) tracksListView.positionViewAtBeginning()
-    if (gridFlickable && gridFlickable.contentY !== 0) gridFlickable.contentY = 0
+    if (gridView) gridView.positionViewAtBeginning()
   }
 
   function isCurrentTrack(track) {
@@ -142,7 +211,7 @@ Item {
   }
 
   function playAll(shuffle) {
-    var list = root.toPlainList(root.items)
+    var list = root.toPlainList(root.trackItems)
     if (!root.svc || !root.isTracks || list.length === 0) return
     var playable = Format.playableTracks(list, 0).tracks
     if (playable.length === 0) return
@@ -158,7 +227,7 @@ Item {
   }
 
   function playTrack(index) {
-    var list = root.toPlainList(root.items)
+    var list = root.toPlainList(root.trackItems)
     if (!root.svc || !root.isTracks || index < 0 || index >= list.length) return
     var track = list[index]
     if (!Format.isTrackAvailable(track)) return
@@ -169,6 +238,22 @@ Item {
     var ctx = { type: "discover", id: "", title: root.sectionTitle || "Discover", artUrl: "" }
     root.svc.playContext(list, index, ctx)
     root.trackSelected(track, index)
+  }
+
+  function openGridEntry(index) {
+    if (index < 0 || index >= gridModel.count) return
+    var d = gridModel.get(index)
+    if (!d) return
+    var id = String(d.itemId || "")
+    var title = String(d.itemTitle || "")
+    var art = String(d.itemArtUrl || "")
+    if (root.sectionKind === "albums") {
+      root.albumSelected(id, title, art)
+    } else if (root.sectionKind === "playlists") {
+      root.playlistSelected(id, title, art)
+    } else if (root.sectionKind === "artists") {
+      root.artistSelected(id, title, art)
+    }
   }
 
   // ---- Keyboard cursor --------------------------------------------------------
@@ -217,35 +302,27 @@ Item {
     root.keyboardNav = false
   }
 
-  function gridCardAt(index) {
-    return root.isArtists ? artistsRepeater.itemAt(index) : mediaRepeater.itemAt(index)
-  }
-
   function firstVisibleIndex() {
-    if (root.items.length === 0) return -1
+    if (root.itemCount === 0) return -1
     if (root.isTracks) {
       var stride = root.rowHeight + root.rowSpacing
       var viewTop = tracksListView.contentY + root.topBarHeight
-      return Math.max(0, Math.min(root.items.length - 1, Math.floor(Math.max(0, viewTop) / stride)))
+      return Math.max(0, Math.min(root.itemCount - 1, Math.floor(Math.max(0, viewTop) / stride)))
     }
-    var gTop = gridFlickable.contentY + root.topBarHeight
-    for (var i = 0; i < root.items.length; i++) {
-      var card = root.gridCardAt(i)
-      if (!card) continue
-      if (card.mapToItem(gridFlickable.contentItem, 0, 0).y + card.height > gTop + 1) return i
-    }
-    return 0
+    var gTop = gridView.contentY + root.topBarHeight
+    var firstRow = Math.floor(Math.max(0, gTop) / Math.max(1, gridView.cellHeight))
+    return Math.max(0, Math.min(root.itemCount - 1, firstRow * root.gridColumns))
   }
 
   function moveCursor(dx, dy) {
-    if (root.items.length === 0) return
+    if (root.itemCount === 0) return
     root.beginKeyboardNav()
     if (root.cursorIndex < 0) {
       root.cursorIndex = root.firstVisibleIndex()
       root.ensureCursorVisible()
       return
     }
-    var count = root.items.length
+    var count = root.itemCount
     var idx = root.cursorIndex
     if (root.isTracks) {
       if (dy === 0) return
@@ -265,7 +342,7 @@ Item {
   }
 
   function pageCursor(direction) {
-    if (root.items.length === 0) return
+    if (root.itemCount === 0) return
     root.beginKeyboardNav()
     if (root.cursorIndex < 0) {
       root.cursorIndex = root.firstVisibleIndex()
@@ -274,41 +351,31 @@ Item {
     }
     if (root.isTracks) {
       var rows = Math.max(1, Math.floor((tracksListView.height - root.topBarHeight - root.bottomInset) / (root.rowHeight + root.rowSpacing)) - 1)
-      root.cursorIndex = Math.max(0, Math.min(root.items.length - 1, root.cursorIndex + direction * rows))
+      root.cursorIndex = Math.max(0, Math.min(root.itemCount - 1, root.cursorIndex + direction * rows))
     } else {
-      root.cursorIndex = Math.max(0, Math.min(root.items.length - 1, root.cursorIndex + direction * root.gridColumns * 2))
+      var gridRows = Math.max(1, Math.floor((gridView.height - root.topBarHeight - root.bottomInset) / Math.max(1, gridView.cellHeight)))
+      root.cursorIndex = Math.max(0, Math.min(root.itemCount - 1, root.cursorIndex + direction * root.gridColumns * gridRows))
     }
     root.ensureCursorVisible()
   }
 
   function homeEndCursor(toEnd) {
-    if (root.items.length === 0) return
+    if (root.itemCount === 0) return
     root.beginKeyboardNav()
-    root.cursorIndex = toEnd ? root.items.length - 1 : 0
+    root.cursorIndex = toEnd ? root.itemCount - 1 : 0
     root.ensureCursorVisible()
   }
 
   function activateCursor(shift) {
     if (root.isTracks) {
-      if (root.cursorIndex < 0 || root.cursorIndex >= root.items.length) {
+      if (root.cursorIndex < 0 || root.cursorIndex >= root.trackItems.length) {
         root.playAll(shift)
         return
       }
       root.playTrack(root.cursorIndex)
       return
     }
-    if (root.cursorIndex < 0 || root.cursorIndex >= root.items.length) return
-    var d = root.items[root.cursorIndex]
-    if (!d) return
-    var id = String(d.id || "")
-    var art = String(d.art_url || "")
-    if (root.sectionKind === "albums") {
-      root.albumSelected(id, String(d.title || ""), art)
-    } else if (root.sectionKind === "playlists") {
-      root.playlistSelected(id, String(d.title || ""), art)
-    } else if (root.sectionKind === "artists") {
-      root.artistSelected(id, String(d.name || d.title || ""), art)
-    }
+    root.openGridEntry(root.cursorIndex)
   }
 
   function ensureCursorVisible() {
@@ -331,20 +398,19 @@ Item {
       tracksListView.contentY = target
       return
     }
-    var card = root.gridCardAt(root.cursorIndex)
-    if (!card) return
-    var cTop = card.mapToItem(gridFlickable.contentItem, 0, 0).y
-    var cBottom = cTop + card.height
-    var gViewTop = gridFlickable.contentY + root.topBarHeight
-    var gViewBottom = gridFlickable.contentY + gridFlickable.height - root.bottomInset
-    var gTarget = gridFlickable.contentY
+    var gRow = Math.floor(root.cursorIndex / Math.max(1, root.gridColumns))
+    var cTop = gRow * gridView.cellHeight
+    var cBottom = cTop + gridView.cellHeight - gridView.cardSpacing
+    var gViewTop = gridView.contentY + root.topBarHeight
+    var gViewBottom = gridView.contentY + gridView.height - root.bottomInset
+    var gTarget = gridView.contentY
     if (cTop - margin < gViewTop) gTarget = cTop - margin - root.topBarHeight
-    else if (cBottom + margin > gViewBottom) gTarget = cBottom + margin - (gridFlickable.height - root.bottomInset)
-    var gMaxY = Math.max(0, gridFlickable.contentHeight - gridFlickable.height)
-    gTarget = Math.max(0, Math.min(gMaxY, gTarget))
-    if (Math.abs(gTarget - gridFlickable.contentY) < 1) return
+    else if (cBottom + margin > gViewBottom) gTarget = cBottom + margin - (gridView.height - root.bottomInset)
+    var gMaxY = Design.maxScrollY(gridView.originY, gridView.contentHeight, gridView.height)
+    gTarget = Math.max(gridView.originY, Math.min(gMaxY, gTarget))
+    if (Math.abs(gTarget - gridView.contentY) < 1) return
     gridScrollHandler.reset()
-    gridFlickable.contentY = gTarget
+    gridView.contentY = gTarget
   }
 
   // ---- Mode 1: Tracks ListView ----------------------------------------------
@@ -355,7 +421,7 @@ Item {
     clip: true
     boundsBehavior: Flickable.StopAtBounds
     spacing: 0
-    model: root.isTracks ? root.items : []
+    model: root.isTracks ? root.trackItems : []
     cacheBuffer: Style.space(320)
 
     SmoothScrollHandler { id: tracksScrollHandler }
@@ -470,7 +536,7 @@ Item {
 
         Item {
           width: parent.width
-          height: root.loading && root.items.length === 0
+          height: root.loading && root.trackItems.length === 0
             ? Math.max(40, tracksListView.height - y - root.bottomInset - Style.space(24))
             : 0
           visible: height > 0
@@ -486,7 +552,7 @@ Item {
         Text {
           textFormat: Text.PlainText
           width: parent.width
-          visible: !root.loading && root.items.length === 0
+          visible: !root.loading && root.trackItems.length === 0
           text: "No tracks available"
           color: root.foreground
           opacity: 0.55
@@ -669,311 +735,208 @@ Item {
     }
   }
 
-  // ---- Mode 2: Albums / Playlists (2-col) & Artists (3-col) Grid ------------
-  Flickable {
-    id: gridFlickable
-    anchors.fill: parent
+  // ---- Mode 2: Virtualised GridView (Albums/Playlists 2-col, Artists 3-col) -
+  // The view sits at `pageGutter - cardPadding` on the left and carries an
+  // extra `cardSpacing` on the right so each cell's right-hand gutter falls
+  // off cleanly while the artworks align with `Design.pageGutter` on both
+  // sides (see Design.gridCardWidth).
+  GridView {
+    id: gridView
+    readonly property int cardPadding: Style.space(6)
+    readonly property int cardSpacing: Style.space(4)
+    readonly property int cardWidth: Math.max(1, cellWidth - cardSpacing)
+    readonly property int cardHeight: root.isArtists ? (cardWidth + 24) : (cardWidth + 42)
+
+    anchors.top: parent.top
+    anchors.bottom: parent.bottom
+    anchors.left: parent.left
+    anchors.right: parent.right
+    anchors.leftMargin: Design.pageGutter - cardPadding
+    anchors.rightMargin: Design.pageGutter - cardPadding - cardSpacing
     visible: !root.isTracks
-    contentWidth: width
-    contentHeight: Design.scrollContentHeight(gridMainCol.implicitHeight, gridFlickable.height, root.bottomInset, 16)
     clip: true
     boundsBehavior: Flickable.StopAtBounds
     flickableDirection: Flickable.VerticalFlick
+    cacheBuffer: Style.space(260)
+    cellWidth: Math.max(1, Math.floor(width / Math.max(1, root.gridColumns)))
+    cellHeight: cardHeight + cardSpacing
+    model: root.isTracks ? null : gridModel
 
     SmoothScrollHandler { id: gridScrollHandler }
+    ScrollAnchor { }
 
-    Column {
-      id: gridMainCol
-      width: gridFlickable.width - 2 * Design.pageGutter
-      anchors.horizontalCenter: parent.horizontalCenter
-      spacing: Style.space(14)
+    header: Item {
+      width: gridView.width
+      height: gridHeaderCol.implicitHeight + Style.space(14)
 
-      Item {
-        width: parent.width
-        height: Design.headerClearance
-      }
+      Column {
+        id: gridHeaderCol
+        x: gridView.cardPadding
+        width: Math.max(0, gridView.width - 2 * gridView.cardPadding - gridView.cardSpacing)
+        spacing: Style.space(14)
 
-      Text {
-        textFormat: Text.PlainText
-        width: parent.width
-        text: root.sectionTitle || "Discover"
-        color: root.foreground
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.heading + 4
-        font.weight: Font.Bold
-        horizontalAlignment: Text.AlignHCenter
-        wrapMode: Text.WordWrap
-      }
+        Item {
+          width: parent.width
+          height: Design.headerClearance
+        }
 
-      Item {
-        width: parent.width
-        height: root.loading && root.items.length === 0
-          ? Math.max(40, gridFlickable.height - y - root.bottomInset - Style.space(24))
-          : 0
-        visible: height > 0
-
-        TidalLogo {
-          anchors.centerIn: parent
-          size: 32
+        Text {
+          textFormat: Text.PlainText
+          width: parent.width
+          text: root.sectionTitle || "Discover"
           color: root.foreground
-          pulsing: root.loading
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.heading + 4
+          font.weight: Font.Bold
+          horizontalAlignment: Text.AlignHCenter
+          wrapMode: Text.WordWrap
         }
-      }
 
-      // 2-column square artwork grid for Albums & Playlists
-      Grid {
-        id: mediaGrid
-        readonly property int cardPadding: Style.space(6)
-        x: -cardPadding
-        width: parent.width + 2 * cardPadding
-        columns: 2
-        spacing: Style.space(4)
-        visible: !root.isTracks && !root.isArtists
+        Item {
+          width: parent.width
+          height: root.loading && gridModel.count === 0
+            ? Math.max(40, gridView.height - y - root.bottomInset - Style.space(24))
+            : 0
+          visible: height > 0
 
-        Repeater {
-          id: mediaRepeater
-          model: (!root.isTracks && !root.isArtists) ? root.items : []
-
-          Rectangle {
-            id: mediaCard
-            required property var modelData
-            required property int index
-            readonly property bool hasCursor: root.keyboardNav && root.cursorIndex === mediaCard.index
-            readonly property bool hovered: mediaMa.containsMouse && !root.keyboardNav
-
-            width: Math.floor((mediaGrid.width - mediaGrid.spacing) / 2)
-            height: width + 42
-            radius: 0
-            border.color: mediaCard.hasCursor ? Color.accent : "transparent"
-            border.width: mediaCard.hasCursor ? 1 : 0
-            color: mediaCard.hasCursor
-              ? Style.hoverFillFor(root.foreground, Color.accent)
-              : "transparent"
-
-            HoverFill {
-              anchors.fill: parent
-              tint: root.foreground
-              strength: 0.1
-              active: mediaCard.hovered
-              instant: root.keyboardNav
-            }
-
-            Column {
-              anchors.fill: parent
-              anchors.margins: mediaGrid.cardPadding
-              spacing: Style.space(3)
-
-              Rectangle {
-                width: parent.width
-                height: width
-                radius: 0
-                color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.1)
-                border.width: 1
-                border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.14)
-
-                RoundedImage {
-                  id: mediaArt
-                  anchors.fill: parent
-                  radius: 0
-                  borderWidth: 1
-                  borderColor: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.14)
-                  source: mediaCard.modelData.art_url || ""
-                  sourceSize.width: 180
-                  sourceSize.height: 180
-                  visible: source !== ""
-                }
-
-                TidalLogo {
-                  anchors.centerIn: parent
-                  size: 32
-                  color: root.foreground
-                  faint: true
-                  visible: !mediaArt.showingImage
-                }
-              }
-
-              FadeText {
-                textFormat: Text.PlainText
-                width: parent.width
-                text: mediaCard.modelData.title || ""
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: 11
-                font.weight: Font.DemiBold
-                maximumLineCount: 1
-              }
-
-              Text {
-                textFormat: Text.PlainText
-                width: parent.width
-                text: {
-                  if (root.sectionKind === "albums") {
-                    var art = mediaCard.modelData.artist || ""
-                    var yr = mediaCard.modelData.year
-                    return yr ? (art ? (art + " · " + yr) : String(yr)) : art
-                  }
-                  var count = mediaCard.modelData.track_count
-                  return (count !== undefined && count !== null && Number(count) > 0)
-                    ? (count + (Number(count) === 1 ? " track" : " tracks"))
-                    : "Playlist"
-                }
-                color: root.foreground
-                opacity: 0.6
-                font.family: root.fontFamily
-                font.pixelSize: 10
-                elide: Text.ElideRight
-              }
-            }
-
-            CursorRules {
-              anchors.fill: parent
-              shown: mediaCard.hasCursor
-            }
-
-            MouseArea {
-              id: mediaMa
-              anchors.fill: parent
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onEntered: root.rowHovered(mediaCard.index)
-              onExited: root.rowUnhovered(mediaCard.index)
-              onClicked: {
-                var id = String(mediaCard.modelData.id || "")
-                var title = String(mediaCard.modelData.title || "")
-                var art = String(mediaCard.modelData.art_url || "")
-                if (root.sectionKind === "albums") {
-                  root.albumSelected(id, title, art)
-                } else {
-                  root.playlistSelected(id, title, art)
-                }
-              }
-            }
+          TidalLogo {
+            anchors.centerIn: parent
+            size: 32
+            color: root.foreground
+            pulsing: root.loading
           }
         }
-      }
 
-      // 3-column circular artist grid
-      Grid {
-        id: artistsGrid
-        readonly property int cardPadding: Style.space(6)
-        x: -cardPadding
-        width: parent.width + 2 * cardPadding
-        columns: 3
-        spacing: Style.space(4)
-        visible: root.isArtists
-
-        Repeater {
-          id: artistsRepeater
-          model: root.isArtists ? root.items : []
-
-          Rectangle {
-            id: artistCard
-            required property var modelData
-            required property int index
-            readonly property bool hasCursor: root.keyboardNav && root.cursorIndex === artistCard.index
-            readonly property bool hovered: artistMa.containsMouse && !root.keyboardNav
-
-            width: Design.cardWidth(artistsGrid.width, artistsGrid.spacing, 3)
-            height: artistCol.implicitHeight + 2 * artistsGrid.cardPadding
-            radius: 0
-            border.color: artistCard.hasCursor ? Color.accent : "transparent"
-            border.width: artistCard.hasCursor ? 1 : 0
-            color: artistCard.hasCursor
-              ? Style.hoverFillFor(root.foreground, Color.accent)
-              : "transparent"
-
-            HoverFill {
-              anchors.fill: parent
-              tint: root.foreground
-              strength: 0.1
-              active: artistCard.hovered
-              instant: root.keyboardNav
-            }
-
-            Column {
-              id: artistCol
-              anchors.fill: parent
-              anchors.margins: artistsGrid.cardPadding
-              spacing: Style.space(3)
-
-              Rectangle {
-                width: parent.width
-                height: width
-                radius: width / 2
-                color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.1)
-                border.width: 1
-                border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.14)
-
-                RoundedImage {
-                  id: artistArt
-                  anchors.fill: parent
-                  radius: width / 2
-                  borderWidth: 1
-                  borderColor: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.14)
-                  source: artistCard.modelData.art_url || ""
-                  sourceSize.width: 220
-                  sourceSize.height: 220
-                  visible: source !== ""
-                }
-
-                TidalLogo {
-                  anchors.centerIn: parent
-                  size: 28
-                  color: root.foreground
-                  faint: true
-                  visible: !artistArt.showingImage
-                }
-              }
-
-              FadeText {
-                textFormat: Text.PlainText
-                width: parent.width
-                text: artistCard.modelData.name || artistCard.modelData.title || ""
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall || 12
-                font.weight: Font.DemiBold
-                horizontalAlignment: Text.AlignHCenter
-                maximumLineCount: 1
-              }
-            }
-
-            CursorRules {
-              anchors.fill: parent
-              shown: artistCard.hasCursor
-            }
-
-            MouseArea {
-              id: artistMa
-              anchors.fill: parent
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onEntered: root.rowHovered(artistCard.index)
-              onExited: root.rowUnhovered(artistCard.index)
-              onClicked: {
-                root.artistSelected(
-                  String(artistCard.modelData.id || ""),
-                  String(artistCard.modelData.name || artistCard.modelData.title || ""),
-                  String(artistCard.modelData.art_url || "")
-                )
-              }
-            }
-          }
+        Text {
+          textFormat: Text.PlainText
+          width: parent.width
+          visible: !root.loading && gridModel.count === 0
+          text: "Nothing to show right now"
+          color: root.foreground
+          opacity: 0.55
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body || 13
+          horizontalAlignment: Text.AlignHCenter
+          topPadding: 28
         }
       }
+    }
 
-      Text {
-        textFormat: Text.PlainText
-        width: parent.width
-        visible: !root.loading && root.items.length === 0
-        text: "Nothing to show right now"
-        color: root.foreground
-        opacity: 0.55
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.body || 13
-        horizontalAlignment: Text.AlignHCenter
-        topPadding: 28
+    delegate: Item {
+      id: gridCell
+      required property int index
+      required property string itemId
+      required property string itemTitle
+      required property string itemSubtitle
+      required property string itemArtUrl
+
+      width: gridView.cellWidth
+      height: gridView.cellHeight
+
+      Rectangle {
+        id: card
+        readonly property bool hasCursor: root.keyboardNav && root.cursorIndex === gridCell.index
+        readonly property bool hovered: cardMa.containsMouse && !root.keyboardNav
+
+        x: 0
+        y: 0
+        width: gridView.cardWidth
+        height: gridView.cardHeight
+        radius: 0
+        border.color: card.hasCursor ? Color.accent : "transparent"
+        border.width: card.hasCursor ? 1 : 0
+        color: card.hasCursor
+          ? Style.hoverFillFor(root.foreground, Color.accent)
+          : "transparent"
+
+        HoverFill {
+          anchors.fill: parent
+          tint: root.foreground
+          strength: 0.1
+          active: card.hovered
+          instant: root.keyboardNav
+        }
+
+        Column {
+          anchors.fill: parent
+          anchors.margins: gridView.cardPadding
+          spacing: Style.space(3)
+
+          Rectangle {
+            width: parent.width
+            height: width
+            radius: root.isArtists ? width / 2 : 0
+            color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.1)
+            border.width: 1
+            border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.14)
+
+            RoundedImage {
+              id: cardArt
+              anchors.fill: parent
+              radius: root.isArtists ? width / 2 : 0
+              borderWidth: 1
+              borderColor: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.14)
+              source: gridCell.itemArtUrl
+              // Matches SearchView's 220x220 so the first cards hit Qt's pixmap cache.
+              sourceSize.width: 220
+              sourceSize.height: 220
+              visible: source !== ""
+            }
+
+            TidalLogo {
+              anchors.centerIn: parent
+              size: root.isArtists ? 28 : 32
+              color: root.foreground
+              faint: true
+              visible: !cardArt.showingImage
+            }
+          }
+
+          FadeText {
+            textFormat: Text.PlainText
+            width: parent.width
+            text: gridCell.itemTitle
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: root.isArtists ? (Style.font.bodySmall || 12) : 11
+            font.weight: Font.DemiBold
+            horizontalAlignment: root.isArtists ? Text.AlignHCenter : Text.AlignLeft
+            maximumLineCount: 1
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            width: parent.width
+            visible: !root.isArtists && gridCell.itemSubtitle !== ""
+            text: gridCell.itemSubtitle
+            color: root.foreground
+            opacity: 0.6
+            font.family: root.fontFamily
+            font.pixelSize: 10
+            elide: Text.ElideRight
+          }
+        }
+
+        CursorRules {
+          anchors.fill: parent
+          shown: card.hasCursor
+        }
+
+        MouseArea {
+          id: cardMa
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onEntered: root.rowHovered(gridCell.index)
+          onExited: root.rowUnhovered(gridCell.index)
+          onClicked: root.openGridEntry(gridCell.index)
+        }
       }
+    }
+
+    footer: Item {
+      width: gridView.width
+      height: root.gridFooterHeight
     }
   }
 }
