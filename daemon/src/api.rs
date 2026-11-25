@@ -90,6 +90,17 @@ pub struct SearchParams {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct DiscoverSectionParams {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    pub kind: String,
+    #[serde(default)]
+    pub view_all: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct LyricsParams {
     pub track_id: String,
     #[serde(default)]
@@ -938,6 +949,34 @@ async fn search_catalogue(state: &AppState, params: SearchParams) -> Value {
     }
 }
 
+async fn get_discover(state: &AppState) -> Value {
+    match state.catalogue.get_discover().await {
+        Ok(sections) => json!({ "sections": sections }),
+        Err(e) => json!({ "sections": [], "error": e }),
+    }
+}
+
+async fn get_discover_section(state: &AppState, params: DiscoverSectionParams) -> Value {
+    match state
+        .catalogue
+        .get_discover_section(&params.id, &params.title, &params.kind, &params.view_all)
+        .await
+    {
+        Ok(section) => serde_json::to_value(section).unwrap_or_default(),
+        Err(e) => json!({
+            "id": params.id,
+            "title": params.title,
+            "kind": params.kind,
+            "view_all": params.view_all,
+            "tracks": [],
+            "albums": [],
+            "playlists": [],
+            "artists": [],
+            "error": e
+        }),
+    }
+}
+
 async fn get_lyrics(state: &AppState, params: LyricsParams) -> Value {
     match state
         .catalogue
@@ -1043,8 +1082,11 @@ async fn auth_logout(state: &AppState) -> Value {
     json!({ "ok": true })
 }
 
+const MAX_RECENT_SEARCHES: usize = 6;
+
 async fn get_recent_searches(state: &AppState) -> Value {
-    let searches = state.recent_searches.read().await.clone();
+    let mut searches = state.recent_searches.read().await.clone();
+    searches.truncate(MAX_RECENT_SEARCHES);
     json!({ "searches": searches })
 }
 
@@ -1055,7 +1097,7 @@ async fn add_recent_search(state: &AppState, req: AddSearchRequest) -> Value {
             let mut list = state.recent_searches.write().await;
             list.retain(|s| s.to_lowercase() != q.to_lowercase());
             list.insert(0, q);
-            list.truncate(10);
+            list.truncate(MAX_RECENT_SEARCHES);
             serde_json::to_vec(&*list)
         };
         if let Ok(data) = data {
@@ -1115,6 +1157,8 @@ pub async fn dispatch(state: &AppState, method: &str, params: Value) -> Result<V
         "album" => get_album(state, decode(params)?).await,
         "album.tracks" => get_album_tracks(state, decode(params)?).await,
         "search" => search_catalogue(state, decode(params)?).await,
+        "discover" => get_discover(state).await,
+        "discover.section" => get_discover_section(state, decode(params)?).await,
         "lyrics" => get_lyrics(state, decode(params)?).await,
         "auth.pkce.start" => auth_pkce_start(state).await,
         "auth.pkce.complete" => auth_pkce_complete(state, decode(params)?).await,

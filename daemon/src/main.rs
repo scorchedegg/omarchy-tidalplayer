@@ -655,7 +655,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut initial_searches = Vec::new();
     if searches_path.exists() {
         if let Ok(content) = std::fs::read_to_string(&searches_path) {
-            if let Ok(list) = serde_json::from_str::<Vec<String>>(&content) {
+            if let Ok(mut list) = serde_json::from_str::<Vec<String>>(&content) {
+                list.truncate(6);
                 initial_searches = list;
             }
         }

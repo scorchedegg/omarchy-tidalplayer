@@ -31,7 +31,7 @@ Item {
   readonly property bool daemonStarting: svc ? (svc.daemonState === "starting" && !root.daemonManualStarting) : false
   readonly property bool daemonBlocked: daemonDown || daemonStarting
 
-  // Navigation state: "nowPlaying", "collections", "collectionList", "search", "queue", "playlist", "artist", "topTracks", "releases", "keybinds", "login"
+  // Navigation state: "nowPlaying", "collections", "collectionList", "search", "discoverSection", "queue", "playlist", "artist", "topTracks", "releases", "keybinds", "login"
   property string currentFace: hasTrack ? "nowPlaying" : "collections"
   property var viewStack: []
   // Forward history: entries popped off viewStack by a back step, returned
@@ -43,6 +43,7 @@ Item {
   property var topTracksParams: ({})
   property var releasesParams: ({ filter: "popular" })
   property var collectionListParams: ({ listType: "playlists", title: "Playlists" })
+  property var discoverSectionParams: ({})
 
   // Entity context menu (playlist and artist More buttons) and the artist
   // biography sheet. Both live here so they can cover the header.
@@ -79,7 +80,10 @@ Item {
     root.syncLoginFace()
     // Cast discovery is on-demand: a sweep when the panel opens, plus the
     // explicit Refresh row in the sheet.
-    if (root.svc) root.svc.refreshCastDevices(true)
+    if (root.svc) {
+      root.svc.refreshCastDevices(true)
+      root.svc.preloadPanelData()
+    }
     Qt.callLater(function() {
       if (!root || !root.alive || !root.panelOpen) return
       if (root.currentFace === "search") header.focusSearch()
@@ -174,6 +178,7 @@ Item {
     if (face === "collections") { colView.scrollToTop(); colView.resetCursor() }
     else if (face === "collectionList") { colListView.scrollToTop(); colListView.resetCursor() }
     else if (face === "search") { searchView.scrollToTop(); searchView.resetCursor() }
+    else if (face === "discoverSection") { discoverSectionView.scrollToTop(); discoverSectionView.resetCursor() }
     else if (face === "queue") { queueView.prepareFreshEntry(); queueView.resetCursor() }
     else if (face === "playlist") { playlistView.clearFilter(); playlistView.scrollToTop(); playlistView.resetCursor() }
     else if (face === "artist") { artistView.scrollToTop(); artistView.resetCursor() }
@@ -258,6 +263,7 @@ Item {
     root.topTracksParams = ({})
     root.releasesParams = ({ filter: "popular" })
     root.collectionListParams = ({ listType: "playlists", title: "Playlists" })
+    root.discoverSectionParams = ({})
     root.currentFace = root.hasTrack ? "nowPlaying" : "collections"
     root.resetFaceState(root.currentFace)
   }
@@ -279,6 +285,7 @@ Item {
     if (face === "topTracks") root.topTracksParams = nextParams
     if (face === "releases") root.releasesParams = nextParams
     if (face === "collectionList") root.collectionListParams = nextParams
+    if (face === "discoverSection") root.discoverSectionParams = nextParams
     // Opening search starts from the requested query (the button passes an
     // empty one); popping back into search must keep the results.
     if (face === "search") header.setSearchQuery(nextParams.query || "")
@@ -305,6 +312,7 @@ Item {
     if (entry.face === "topTracks") root.topTracksParams = root.viewParams
     if (entry.face === "releases") root.releasesParams = root.viewParams
     if (entry.face === "collectionList") root.collectionListParams = root.viewParams
+    if (entry.face === "discoverSection") root.discoverSectionParams = root.viewParams
     root.currentFace = entry.face
     if (entry.face === "search") header.showSearchNow()
     if (entry.face === "collectionList" && prevFace === "collectionList") {
@@ -357,6 +365,7 @@ Item {
     if (face === "topTracks") root.topTracksParams = root.viewParams
     if (face === "releases") root.releasesParams = root.viewParams
     if (face === "collectionList") root.collectionListParams = root.viewParams
+    if (face === "discoverSection") root.discoverSectionParams = root.viewParams
     if (face === "search") header.setSearchQuery(root.viewParams.query || "")
     root.resetFaceState(face)
     root.currentFace = face
@@ -383,6 +392,7 @@ Item {
     else if (root.currentFace === "releases") view = releasesView
     else if (root.currentFace === "collectionList") view = colListView
     else if (root.currentFace === "search") view = searchView
+    else if (root.currentFace === "discoverSection") view = discoverSectionView
     else if (root.currentFace === "collections") view = colView
     if (!view || typeof view[command] !== "function") return
     view[command].apply(view, args || [])
@@ -529,6 +539,34 @@ Item {
       root.pushFace("playlist", { playlistId: "favorites", itemType: "favorites", title: "Tracks", subtitle: "", artUrl: "" })
     } else if (ctx.type === "playlist") {
       root.pushFace("playlist", { playlistId: ctx.id, itemType: "playlist", title: ctx.title, artUrl: ctx.artUrl })
+    } else if (ctx.type === "discover") {
+      var sections = (root.svc && root.svc.discoverSections) ? root.svc.discoverSections : []
+      var matched = null
+      for (var i = 0; i < sections.length; i++) {
+        if (sections[i] && sections[i].kind === "tracks" && (!ctx.title || sections[i].title === ctx.title)) {
+          matched = sections[i]
+          break
+        }
+      }
+      if (matched) {
+        var matchedViewAll = []
+        if (matched.view_all && matched.view_all.length) {
+          for (var j = 0; j < matched.view_all.length; j++) matchedViewAll.push(String(matched.view_all[j]))
+        }
+        var matchedTracks = []
+        if (matched.tracks && matched.tracks.length) {
+          for (var k = 0; k < matched.tracks.length; k++) matchedTracks.push(matched.tracks[k])
+        }
+        root.pushFace("discoverSection", {
+          id: matched.id || "",
+          title: matched.title || ctx.title || "Discover",
+          kind: "tracks",
+          viewAll: matchedViewAll,
+          seedItems: matchedTracks
+        })
+      } else {
+        root.pushFace("search", { query: "" })
+      }
     } else {
       root.pushFace("collections", {})
     }
@@ -970,6 +1008,62 @@ Item {
         onPlaylistSelected: function(id, title, artUrl) {
           root.pushFace("playlist", { playlistId: id, itemType: "playlist", title: title, artUrl: artUrl })
         }
+        onDiscoverSectionSelected: function(section) {
+          if (!section) return
+          var kind = String(section.kind || "albums")
+          var rawSeeds = kind === "tracks" ? section.tracks
+            : (kind === "albums" ? section.albums
+            : (kind === "playlists" ? section.playlists
+            : section.artists))
+          var seeds = []
+          if (rawSeeds && rawSeeds.length) {
+            for (var i = 0; i < rawSeeds.length; i++) seeds.push(rawSeeds[i])
+          }
+          var viewAll = []
+          if (section.view_all && section.view_all.length) {
+            for (var j = 0; j < section.view_all.length; j++) viewAll.push(String(section.view_all[j]))
+          }
+          root.pushFace("discoverSection", {
+            id: String(section.id || ""),
+            title: String(section.title || "Discover"),
+            kind: kind,
+            viewAll: viewAll,
+            seedItems: seeds
+          })
+        }
+        onCurrentTrackClicked: root.setFace("nowPlaying")
+      }
+
+      // View D2: Discover Section ("View all" from SearchView)
+      DiscoverSectionView {
+        id: discoverSectionView
+        anchors.fill: parent
+        svc: root.svc
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        enabled: root.currentFace === "discoverSection"
+        bottomInset: collapsedPlayer.shouldBeVisible ? collapsedPlayer.height : 0
+        sectionId: root.discoverSectionParams.id || ""
+        sectionTitle: root.discoverSectionParams.title || ""
+        sectionKind: root.discoverSectionParams.kind || "albums"
+        viewAllPaths: root.discoverSectionParams.viewAll || []
+        seedItems: root.discoverSectionParams.seedItems || []
+
+        opacity: root.currentFace === "discoverSection" ? 1.0 : 0.0
+        visible: opacity > 0.01
+
+        Behavior on opacity { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+
+        onArtistSelected: function(id, name, artUrl) {
+          root.pushFace("artist", { artistId: id || "", name: name || "Artist", artUrl: artUrl || "" })
+        }
+        onAlbumSelected: function(id, title, artUrl) {
+          root.pushFace("playlist", { playlistId: id, itemType: "album", title: title, artUrl: artUrl })
+        }
+        onPlaylistSelected: function(id, title, artUrl) {
+          root.pushFace("playlist", { playlistId: id, itemType: "playlist", title: title, artUrl: artUrl })
+        }
+        onPlaybackStarted: root.setFace("nowPlaying", {})
         onCurrentTrackClicked: root.setFace("nowPlaying")
       }
 

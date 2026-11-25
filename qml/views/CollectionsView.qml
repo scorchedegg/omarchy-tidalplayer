@@ -29,8 +29,9 @@ Item {
 
   readonly property var recentItems: svc ? svc.recentItems : []
   // The first six of the account's Custom mixes page (Daily Discovery, New
-  // Arrivals, My Mix 1-4); the full list lives on the Mixes page.
-  property var mixItems: []
+  // Arrivals, My Mix 1-4); the full list lives on the Mixes page. Backed by
+  // Service.mixes so panel-open preloading paints immediately.
+  readonly property var mixItems: (svc && svc.mixes) ? svc.mixes : []
   property bool loading: false
   property int requestGeneration: 0
 
@@ -47,7 +48,7 @@ Item {
       root.loading = false
       return
     }
-    if (root.recentItems.length === 0) root.loading = true
+    if (root.recentItems.length === 0 && root.mixItems.length === 0) root.loading = true
     // Two catalogue calls feed the page; the loader clears when both land so
     // the Mixes section cannot pop in after the spinner has gone.
     var pending = 2
@@ -57,9 +58,8 @@ Item {
       if (pending <= 0) root.loading = false
     }
     root.svc.fetchRecent(function() { done() })
-    root.svc.fetchMixes(function(list) {
+    root.svc.fetchMixes(function() {
       if (!root || !root.alive || generation !== root.requestGeneration) return
-      root.mixItems = list || []
       done()
     })
   }
@@ -293,7 +293,7 @@ Item {
   }
 
   onSvcChanged: if (root.svc && visible) root.refresh()
-  onVisibleChanged: if (visible && root.svc && (root.recentItems.length === 0 || root.mixItems.length === 0)) root.refresh()
+  onVisibleChanged: if (visible && root.svc) root.refresh()
   Component.onCompleted: if (root.visible) root.refresh()
 
   // Pulsing TIDAL Logo loading indicator

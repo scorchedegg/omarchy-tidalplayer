@@ -17,6 +17,8 @@ const API_V2_BASE: &str = "https://api.tidal.com/v2";
 /// TIDAL serves animated cover artwork as short silent MP4 loops.
 const VIDEO_COVER_SIZE: u32 = 640;
 const FAVORITE_CACHE_TTL: Duration = Duration::from_secs(180);
+const DISCOVER_CACHE_TTL: Duration = Duration::from_secs(20 * 60);
+const DISCOVER_SECTION_CACHE_LIMIT: usize = 16;
 
 /// The user's whole favourite-track list, fetched once. `/status` and every
 /// transport action ask for the current track's favourite flag; a per-track
@@ -230,6 +232,69 @@ pub struct CatalogueManager {
     /// Recently resolved playback sources, so going back to a track that just
     /// played does not pay the playback-info round trip again.
     recent_streams: RecentStreams,
+    /// Cached personalized Discover feed (search pre-query view), per user.
+    discover_cache: Mutex<Option<DiscoverCache>>,
+    discover_fetch: tokio::sync::Mutex<()>,
+    /// Cached Custom mixes feed (Music & Mixes pages), per user.
+    mixes_cache: Mutex<Option<MixesCache>>,
+    mixes_fetch: tokio::sync::Mutex<()>,
+    /// Cached expanded "View all" pages for Discover sections.
+    discover_section_cache: Mutex<HashMap<String, DiscoverSectionCacheEntry>>,
+}
+
+struct MixesCache {
+    user_id: u64,
+    mixes: Vec<RecentItem>,
+    fetched_at: Instant,
+}
+
+impl MixesCache {
+    fn is_fresh(&self, user_id: u64) -> bool {
+        self.user_id == user_id && self.fetched_at.elapsed() < DISCOVER_CACHE_TTL
+    }
+}
+
+struct DiscoverCache {
+    user_id: u64,
+    sections: Vec<DiscoverSection>,
+    fetched_at: Instant,
+}
+
+impl DiscoverCache {
+    fn is_fresh(&self, user_id: u64) -> bool {
+        self.user_id == user_id && self.fetched_at.elapsed() < DISCOVER_CACHE_TTL
+    }
+}
+
+struct DiscoverSectionCacheEntry {
+    user_id: u64,
+    section: DiscoverSection,
+    fetched_at: Instant,
+}
+
+impl DiscoverSectionCacheEntry {
+    fn is_fresh(&self, user_id: u64) -> bool {
+        self.user_id == user_id && self.fetched_at.elapsed() < DISCOVER_CACHE_TTL
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoverSection {
+    pub id: String,
+    pub title: String,
+    /// "tracks", "albums", "playlists", or "artists".
+    pub kind: String,
+    /// Allowed relative TIDAL paths backing the "View all" page.
+    #[serde(default)]
+    pub view_all: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<TrackItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub albums: Vec<AlbumItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub playlists: Vec<PlaylistItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artists: Vec<ArtistItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -319,6 +384,11 @@ impl CatalogueManager {
             video_cover_pending: Mutex::new(HashSet::new()),
             artist_image_cache: Mutex::new(HashMap::new()),
             recent_streams: RecentStreams::default(),
+            discover_cache: Mutex::new(None),
+            discover_fetch: tokio::sync::Mutex::new(()),
+            mixes_cache: Mutex::new(None),
+            mixes_fetch: tokio::sync::Mutex::new(()),
+            discover_section_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -827,6 +897,22 @@ impl CatalogueManager {
     }
 
     pub async fn get_mixes(&self) -> Result<Vec<RecentItem>, String> {
+        let uid = {
+            let tokens = self.auth.tokens.read().await;
+            tokens.user_id
+        };
+        if uid != 0 {
+            if let Some(cached) = self.cached_mixes(uid) {
+                return Ok(cached);
+            }
+        }
+        let _fetch = self.mixes_fetch.lock().await;
+        if uid != 0 {
+            if let Some(cached) = self.cached_mixes(uid) {
+                return Ok(cached);
+            }
+        }
+
         // The Custom mixes page is the one TIDAL's web player shows behind
         // "view all": Daily Discovery, My Mix 1-8 and New Arrivals, with no
         // video mixes. The older collection page is still served for accounts
@@ -916,7 +1002,25 @@ impl CatalogueManager {
             let at = mixes.len().min(1);
             mixes.insert(at, mix);
         }
+        if uid != 0 && !mixes.is_empty() {
+            if let Ok(mut cache) = self.mixes_cache.lock() {
+                *cache = Some(MixesCache {
+                    user_id: uid,
+                    mixes: mixes.clone(),
+                    fetched_at: Instant::now(),
+                });
+            }
+        }
         Ok(mixes)
+    }
+
+    fn cached_mixes(&self, user_id: u64) -> Option<Vec<RecentItem>> {
+        let cache = self.mixes_cache.lock().ok()?;
+        let entry = cache.as_ref()?;
+        if !entry.is_fresh(user_id) {
+            return None;
+        }
+        Some(entry.mixes.clone())
     }
 
     /// The signed-in account's own profile. TIDAL's `username` is the account
@@ -1141,6 +1245,15 @@ impl CatalogueManager {
             cache.clear();
         }
         if let Ok(mut cache) = self.artist_image_cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut cache) = self.discover_cache.lock() {
+            *cache = None;
+        }
+        if let Ok(mut cache) = self.mixes_cache.lock() {
+            *cache = None;
+        }
+        if let Ok(mut cache) = self.discover_section_cache.lock() {
             cache.clear();
         }
         self.recent_streams.clear();
@@ -2539,6 +2652,216 @@ impl CatalogueManager {
         })
     }
 
+    async fn v2_discover_url(&self, path: &str) -> String {
+        let country = {
+            let tokens = self.auth.tokens.read().await;
+            if tokens.country_code.is_empty() {
+                "US".to_string()
+            } else {
+                tokens.country_code.clone()
+            }
+        };
+        let trimmed = path.trim_start_matches('/');
+        let sep = if trimmed.contains('?') { "&" } else { "?" };
+        format!(
+            "{API_V2_BASE}/{trimmed}{sep}countryCode={country}&locale=en_US&deviceType=BROWSER&platform=WEB"
+        )
+    }
+
+    /// Personalized discovery sections for the Search page (before a query is
+    /// typed), sourced from TIDAL's v2 static home feed (page 1 + page 2) with
+    /// an editorial fallback for sparse accounts. Cached per user so reopening
+    /// Search stays instant.
+    pub async fn get_discover(&self) -> Result<Vec<DiscoverSection>, String> {
+        let uid = {
+            let tokens = self.auth.tokens.read().await;
+            tokens.user_id
+        };
+        if uid == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(cached) = self.cached_discover(uid) {
+            return Ok(cached);
+        }
+
+        let _fetch = self.discover_fetch.lock().await;
+        if let Some(cached) = self.cached_discover(uid) {
+            return Ok(cached);
+        }
+
+        let mut pages = Vec::new();
+        let page1_url = self.v2_discover_url("home/feed/static").await;
+        match self.authed_get(&page1_url).await {
+            Ok(page1) => {
+                let cursor = page1
+                    .get("page")
+                    .and_then(|p| p.get("cursor"))
+                    .and_then(|c| c.as_str())
+                    .filter(|c| !c.is_empty())
+                    .map(str::to_string);
+                pages.push(page1);
+                if let Some(cursor) = cursor {
+                    let encoded = urlencoding_simple(&cursor);
+                    let page2_url = self
+                        .v2_discover_url(&format!("home/feed/static?cursor={encoded}"))
+                        .await;
+                    if let Ok(page2) = self.authed_get(&page2_url).await {
+                        pages.push(page2);
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("Personalized v2 home feed unavailable ({e}); falling back to explore");
+            }
+        }
+
+        let mut sections = parse_discover_feed(&pages);
+
+        // Fallback for fresh accounts with no personalised recommendations yet.
+        if sections.is_empty() {
+            if let Ok(explore) = self
+                .authed_get("/pages/explore_new_music?deviceType=BROWSER")
+                .await
+            {
+                sections = parse_v1_explore_fallback(&explore);
+            }
+        }
+
+        // Always try to supply an Artists section at the bottom: if the
+        // personalised taste modules had none, fall back to TIDAL RISING.
+        if !sections.iter().any(|s| s.kind == "artists") {
+            if let Ok(rising) = self.authed_get("/pages/rising?deviceType=BROWSER").await {
+                if let Some(artists_section) = parse_v1_rising_artists(&rising) {
+                    sections.push(artists_section);
+                }
+            }
+        }
+
+        if !sections.is_empty() {
+            if let Ok(mut cache) = self.discover_cache.lock() {
+                *cache = Some(DiscoverCache {
+                    user_id: uid,
+                    sections: sections.clone(),
+                    fetched_at: Instant::now(),
+                });
+            }
+        }
+        Ok(sections)
+    }
+
+    fn cached_discover(&self, user_id: u64) -> Option<Vec<DiscoverSection>> {
+        let cache = self.discover_cache.lock().ok()?;
+        let entry = cache.as_ref()?;
+        if !entry.is_fresh(user_id) {
+            return None;
+        }
+        Some(entry.sections.clone())
+    }
+
+    /// Full expanded list behind a Discover section's "View all" link.
+    pub async fn get_discover_section(
+        &self,
+        id: &str,
+        title: &str,
+        kind: &str,
+        view_all: &[String],
+    ) -> Result<DiscoverSection, String> {
+        let uid = {
+            let tokens = self.auth.tokens.read().await;
+            tokens.user_id
+        };
+        if uid == 0 {
+            return Err("Not logged in".to_string());
+        }
+        if !matches!(kind, "tracks" | "albums" | "playlists" | "artists") {
+            return Err(format!("Unsupported discover kind: {kind}"));
+        }
+        if view_all.is_empty() {
+            return Err("No view-all path provided".to_string());
+        }
+        for path in view_all {
+            if !is_allowed_discover_path(path) {
+                return Err(format!("Rejected discover path: {path}"));
+            }
+        }
+
+        let cache_key = format!("{kind}|{}", view_all.join(","));
+        if let Ok(cache) = self.discover_section_cache.lock() {
+            if let Some(entry) = cache.get(&cache_key) {
+                if entry.is_fresh(uid) {
+                    let mut section = entry.section.clone();
+                    if !title.is_empty() {
+                        section.title = title.to_string();
+                    }
+                    return Ok(section);
+                }
+            }
+        }
+
+        // Fetch all backing paths concurrently (e.g. multiple taste modules for
+        // the combined Artists section) and merge/de-duplicate in order.
+        let responses = futures::future::join_all(view_all.iter().map(|path| async move {
+            if let Some(v1_path) = path.strip_prefix("v1:") {
+                let sep = if v1_path.contains('?') { "&" } else { "?" };
+                let full = format!("/{}{sep}deviceType=BROWSER", v1_path.trim_start_matches('/'));
+                self.authed_get(&full).await
+            } else {
+                let url = self.v2_discover_url(path).await;
+                self.authed_get(&url).await
+            }
+        }))
+        .await;
+
+        let mut payloads = Vec::new();
+        let mut first_err = None;
+        for res in responses {
+            match res {
+                Ok(val) => payloads.push(val),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        if payloads.is_empty() {
+            return Err(first_err.unwrap_or_else(|| "Failed to load section".to_string()));
+        }
+
+        let resolved_title = if !title.is_empty() {
+            title.to_string()
+        } else {
+            payloads
+                .first()
+                .and_then(|v| v.get("title"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Discover")
+                .to_string()
+        };
+
+        let section = parse_discover_section_payloads(id, &resolved_title, kind, view_all, &payloads);
+
+        if let Ok(mut cache) = self.discover_section_cache.lock() {
+            if cache.len() >= DISCOVER_SECTION_CACHE_LIMIT {
+                let oldest = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.fetched_at)
+                    .map(|(k, _)| k.clone());
+                if let Some(key) = oldest {
+                    cache.remove(&key);
+                }
+            }
+            cache.insert(
+                cache_key,
+                DiscoverSectionCacheEntry {
+                    user_id: uid,
+                    section: section.clone(),
+                    fetched_at: Instant::now(),
+                },
+            );
+        }
+
+        Ok(section)
+    }
+
     pub async fn get_lyrics(
         &self,
         track_id: &str,
@@ -2893,6 +3216,537 @@ fn parse_playlist_item(item: &serde_json::Value) -> Option<PlaylistItem> {
     })
 }
 
+/// Only relative TIDAL home/explore paths may be passed through `discover.section`.
+fn is_allowed_discover_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.contains("..")
+        || path.contains("://")
+        || path.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    path.starts_with("home/pages/") || path.starts_with("v1:pages/")
+}
+
+fn parse_discover_album(entry: &serde_json::Value) -> Option<AlbumItem> {
+    let item = entry.get("data").or_else(|| entry.get("item")).unwrap_or(entry);
+    let id = item.get("id").and_then(|v| {
+        v.as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| v.as_str().map(str::to_string))
+    })?;
+    if id.is_empty() {
+        return None;
+    }
+    let title = item
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if title.trim().is_empty() {
+        return None;
+    }
+    let artist = item
+        .get("artists")
+        .and_then(|a| a.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|a| a.get("name"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            item.get("artist")
+                .and_then(|a| a.get("name"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("")
+        .to_string();
+    let cover = item.get("cover").and_then(|v| v.as_str());
+    let year = item
+        .get("releaseDate")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.get(0..4))
+        .and_then(|y| y.parse::<u32>().ok());
+    Some(AlbumItem {
+        id,
+        title,
+        artist,
+        year,
+        art_url: CatalogueManager::format_art_url(cover, 320),
+        release_type: release_type(item),
+        live: false,
+        popularity: item
+            .get("popularity")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32,
+    })
+}
+
+fn parse_discover_playlist(entry: &serde_json::Value) -> Option<PlaylistItem> {
+    let item = entry.get("data").or_else(|| entry.get("item")).unwrap_or(entry);
+    let id = item
+        .get("uuid")
+        .or_else(|| item.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if id.is_empty() {
+        return None;
+    }
+    // Prefer TIDAL's dedicated square playlist artwork for square cards,
+    // falling back to the 3:2 playlist banner image when absent.
+    let art_url = item
+        .get("squareImage")
+        .and_then(|v| v.as_str())
+        .and_then(|h| CatalogueManager::format_art_url(Some(h), 320))
+        .or_else(|| {
+            CatalogueManager::format_playlist_art_url(item.get("image").and_then(|v| v.as_str()))
+        });
+    Some(PlaylistItem {
+        id,
+        title: item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        description: item
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        art_url,
+        track_count: item
+            .get("numberOfTracks")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize),
+    })
+}
+
+fn parse_discover_artist(entry: &serde_json::Value) -> Option<ArtistItem> {
+    let item = entry.get("data").or_else(|| entry.get("item")).unwrap_or(entry);
+    let id = item.get("id").and_then(|v| {
+        v.as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| v.as_str().map(str::to_string))
+    })?;
+    if id.is_empty() {
+        return None;
+    }
+    let name = item
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if name.trim().is_empty() {
+        return None;
+    }
+    let pic = item
+        .get("picture")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            item.get("selectedAlbumCoverFallback")
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| item.get("squareImage").and_then(|v| v.as_str()))
+        .or_else(|| item.get("image").and_then(|v| v.as_str()));
+    Some(ArtistItem {
+        id,
+        name,
+        art_url: CatalogueManager::format_art_url(pic, 320),
+        fans: None,
+    })
+}
+
+fn parse_discover_track(entry: &serde_json::Value) -> Option<TrackItem> {
+    let item = entry.get("data").or_else(|| entry.get("item")).unwrap_or(entry);
+    CatalogueManager::parse_single_track(item)
+}
+
+/// Extracts discovery sections from TIDAL's `v2/home/feed/static` pages.
+/// Library duplicates (Shortcuts, Recently played, Custom mixes, Favorite
+/// artists) and "Because you listened to" context shelves are intentionally
+/// omitted; artists from the personalised taste modules are combined into one
+/// Artists section pinned at the bottom.
+fn parse_discover_feed(pages: &[serde_json::Value]) -> Vec<DiscoverSection> {
+    const WANTED: [(&str, &str, &str); 5] = [
+        ("NEW_TRACK_SUGGESTIONS", "tracks", "Recommended new tracks"),
+        ("ALBUM_RECOMMENDATIONS", "albums", "Albums you'll enjoy"),
+        ("NEW_ALBUM_SUGGESTIONS", "albums", "Suggested new albums"),
+        (
+            "RECOMMENDED_USERS_PLAYLISTS",
+            "playlists",
+            "User playlists you'll love",
+        ),
+        (
+            "SUGGESTED_ESSENTIAL_PLAYLISTS",
+            "playlists",
+            "Essentials to explore",
+        ),
+    ];
+
+    let mut by_id: HashMap<&str, DiscoverSection> = HashMap::new();
+    let mut artists: Vec<ArtistItem> = Vec::new();
+    let mut seen_artists: HashSet<String> = HashSet::new();
+    let mut artist_view_all: Vec<String> = Vec::new();
+
+    for page in pages {
+        let Some(modules) = page.get("items").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for module in modules {
+            let module_id = module
+                .get("moduleId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let items = module
+                .get("items")
+                .and_then(|v| v.as_array())
+                .map(|a| a.as_slice())
+                .unwrap_or(&[]);
+            let view_all_path = module
+                .get("viewAll")
+                .and_then(|v| v.as_str())
+                .filter(|p| is_allowed_discover_path(p))
+                .map(str::to_string);
+
+            if module_id.starts_with("BASED_ON_YOUR_INTERESTS") {
+                let mut added_any = false;
+                for entry in items {
+                    if entry.get("type").and_then(|v| v.as_str()) == Some("ARTIST") {
+                        if let Some(artist) = parse_discover_artist(entry) {
+                            if seen_artists.insert(artist.id.clone()) {
+                                artists.push(artist);
+                                added_any = true;
+                            }
+                        }
+                    }
+                }
+                if added_any {
+                    if let Some(path) = view_all_path {
+                        if !artist_view_all.contains(&path) {
+                            artist_view_all.push(path);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let Some(&(wanted_id, kind, default_title)) =
+                WANTED.iter().find(|&&(id, _, _)| id == module_id)
+            else {
+                continue;
+            };
+            if by_id.contains_key(wanted_id) {
+                continue;
+            }
+            let title = module
+                .get("title")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(default_title)
+                .to_string();
+            let view_all = view_all_path.into_iter().collect();
+
+            let mut section = DiscoverSection {
+                id: wanted_id.to_string(),
+                title,
+                kind: kind.to_string(),
+                view_all,
+                tracks: Vec::new(),
+                albums: Vec::new(),
+                playlists: Vec::new(),
+                artists: Vec::new(),
+            };
+            match kind {
+                "tracks" => {
+                    let mut seen = HashSet::new();
+                    for entry in items {
+                        if let Some(t) = parse_discover_track(entry) {
+                            if seen.insert(t.id.clone()) {
+                                section.tracks.push(t);
+                            }
+                        }
+                    }
+                    if section.tracks.is_empty() {
+                        continue;
+                    }
+                }
+                "albums" => {
+                    let mut seen = HashSet::new();
+                    for entry in items {
+                        if let Some(a) = parse_discover_album(entry) {
+                            if seen.insert(a.id.clone()) {
+                                section.albums.push(a);
+                            }
+                        }
+                    }
+                    if section.albums.is_empty() {
+                        continue;
+                    }
+                }
+                "playlists" => {
+                    let mut seen = HashSet::new();
+                    for entry in items {
+                        if let Some(p) = parse_discover_playlist(entry) {
+                            if seen.insert(p.id.clone()) {
+                                section.playlists.push(p);
+                            }
+                        }
+                    }
+                    if section.playlists.is_empty() {
+                        continue;
+                    }
+                }
+                _ => continue,
+            }
+            by_id.insert(wanted_id, section);
+        }
+    }
+
+    let mut sections: Vec<DiscoverSection> = WANTED
+        .iter()
+        .filter_map(|&(id, _, _)| by_id.remove(id))
+        .collect();
+
+    if !artists.is_empty() {
+        sections.push(DiscoverSection {
+            id: "DISCOVER_ARTISTS".to_string(),
+            title: "Artists for you".to_string(),
+            kind: "artists".to_string(),
+            view_all: artist_view_all,
+            tracks: Vec::new(),
+            albums: Vec::new(),
+            playlists: Vec::new(),
+            artists,
+        });
+    }
+
+    sections
+}
+
+fn parse_v1_explore_fallback(val: &serde_json::Value) -> Vec<DiscoverSection> {
+    let mut sections = Vec::new();
+    let Some(rows) = val.get("rows").and_then(|v| v.as_array()) else {
+        return sections;
+    };
+    for row in rows {
+        let Some(modules) = row.get("modules").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for module in modules {
+            let mod_type = module.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let title = module
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let items = module
+                .get("pagedList")
+                .and_then(|p| p.get("items"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.as_slice())
+                .unwrap_or(&[]);
+            let show_more = module
+                .get("showMore")
+                .and_then(|s| s.get("apiPath"))
+                .and_then(|v| v.as_str())
+                .map(|p| format!("v1:{}", p.trim_start_matches('/')))
+                .filter(|p| is_allowed_discover_path(p));
+
+            match mod_type {
+                "TRACK_LIST" => {
+                    let tracks: Vec<TrackItem> =
+                        items.iter().filter_map(parse_discover_track).collect();
+                    if !tracks.is_empty() {
+                        sections.push(DiscoverSection {
+                            id: "EXPLORE_NEW_TRACKS".to_string(),
+                            title: if title.is_empty() {
+                                "New Tracks".to_string()
+                            } else {
+                                title
+                            },
+                            kind: "tracks".to_string(),
+                            view_all: show_more.into_iter().collect(),
+                            tracks,
+                            albums: Vec::new(),
+                            playlists: Vec::new(),
+                            artists: Vec::new(),
+                        });
+                    }
+                }
+                "ALBUM_LIST" => {
+                    let albums: Vec<AlbumItem> =
+                        items.iter().filter_map(parse_discover_album).collect();
+                    if !albums.is_empty() {
+                        sections.push(DiscoverSection {
+                            id: "EXPLORE_NEW_ALBUMS".to_string(),
+                            title: if title.is_empty() {
+                                "New Albums".to_string()
+                            } else {
+                                title
+                            },
+                            kind: "albums".to_string(),
+                            view_all: show_more.into_iter().collect(),
+                            tracks: Vec::new(),
+                            albums,
+                            playlists: Vec::new(),
+                            artists: Vec::new(),
+                        });
+                    }
+                }
+                "PLAYLIST_LIST" => {
+                    let playlists: Vec<PlaylistItem> =
+                        items.iter().filter_map(parse_discover_playlist).collect();
+                    if !playlists.is_empty() {
+                        sections.push(DiscoverSection {
+                            id: "EXPLORE_NEW_PLAYLISTS".to_string(),
+                            title: if title.is_empty() {
+                                "New Arrivals".to_string()
+                            } else {
+                                title
+                            },
+                            kind: "playlists".to_string(),
+                            view_all: show_more.into_iter().collect(),
+                            tracks: Vec::new(),
+                            albums: Vec::new(),
+                            playlists,
+                            artists: Vec::new(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    sections
+}
+
+fn parse_v1_rising_artists(val: &serde_json::Value) -> Option<DiscoverSection> {
+    let rows = val.get("rows").and_then(|v| v.as_array())?;
+    for row in rows {
+        let Some(modules) = row.get("modules").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for module in modules {
+            if module.get("type").and_then(|v| v.as_str()) != Some("ARTIST_LIST") {
+                continue;
+            }
+            let items = module
+                .get("pagedList")
+                .and_then(|p| p.get("items"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.as_slice())
+                .unwrap_or(&[]);
+            let artists: Vec<ArtistItem> =
+                items.iter().filter_map(parse_discover_artist).collect();
+            if !artists.is_empty() {
+                let show_more = module
+                    .get("showMore")
+                    .and_then(|s| s.get("apiPath"))
+                    .and_then(|v| v.as_str())
+                    .map(|p| format!("v1:{}", p.trim_start_matches('/')))
+                    .filter(|p| is_allowed_discover_path(p));
+                return Some(DiscoverSection {
+                    id: "RISING_ARTISTS".to_string(),
+                    title: "Rising Artists".to_string(),
+                    kind: "artists".to_string(),
+                    view_all: show_more.into_iter().collect(),
+                    tracks: Vec::new(),
+                    albums: Vec::new(),
+                    playlists: Vec::new(),
+                    artists,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn collect_payload_items<'a>(val: &'a serde_json::Value) -> Vec<&'a serde_json::Value> {
+    if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+        return items.iter().collect();
+    }
+    let mut out = Vec::new();
+    if let Some(rows) = val.get("rows").and_then(|v| v.as_array()) {
+        for row in rows {
+            if let Some(modules) = row.get("modules").and_then(|v| v.as_array()) {
+                for module in modules {
+                    if let Some(items) = module
+                        .get("pagedList")
+                        .and_then(|p| p.get("items"))
+                        .and_then(|v| v.as_array())
+                    {
+                        out.extend(items.iter());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_discover_section_payloads(
+    id: &str,
+    title: &str,
+    kind: &str,
+    view_all: &[String],
+    payloads: &[serde_json::Value],
+) -> DiscoverSection {
+    let mut section = DiscoverSection {
+        id: id.to_string(),
+        title: title.to_string(),
+        kind: kind.to_string(),
+        view_all: view_all.to_vec(),
+        tracks: Vec::new(),
+        albums: Vec::new(),
+        playlists: Vec::new(),
+        artists: Vec::new(),
+    };
+    let mut seen = HashSet::new();
+    for payload in payloads {
+        for entry in collect_payload_items(payload) {
+            let entry_type = entry.get("type").and_then(|v| v.as_str());
+            match kind {
+                "tracks" => {
+                    if entry_type.is_none_or(|t| t == "TRACK") {
+                        if let Some(t) = parse_discover_track(entry) {
+                            if seen.insert(t.id.clone()) {
+                                section.tracks.push(t);
+                            }
+                        }
+                    }
+                }
+                "albums" => {
+                    if entry_type.is_none_or(|t| t == "ALBUM") {
+                        if let Some(a) = parse_discover_album(entry) {
+                            if seen.insert(a.id.clone()) {
+                                section.albums.push(a);
+                            }
+                        }
+                    }
+                }
+                "playlists" => {
+                    if entry_type.is_none_or(|t| t == "PLAYLIST") {
+                        if let Some(p) = parse_discover_playlist(entry) {
+                            if seen.insert(p.id.clone()) {
+                                section.playlists.push(p);
+                            }
+                        }
+                    }
+                }
+                "artists" => {
+                    if entry_type.is_none_or(|t| t == "ARTIST") {
+                        if let Some(a) = parse_discover_artist(entry) {
+                            if seen.insert(a.id.clone()) {
+                                section.artists.push(a);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    section
+}
+
 /// One artist's `filter=ALL` release feed as the discography shows it: newest
 /// first, with albums, EPs and singles in the same list. TIDAL frequently
 /// returns the same release several times (stereo and Dolby Atmos versions,
@@ -3101,9 +3955,10 @@ fn urlencoding_simple(s: &str) -> String {
 mod tests {
     use super::{
         clean_bio_text, entity_favorite_id, fans_from_popularity, favorite_track_id, format_fans,
-        is_asset_unavailable_401, is_live_release, is_permanent_album_error,
-        parse_artist_releases, CatalogueManager, EntityFavorites, FavoriteTracks, RecentStream,
-        RecentStreams, FAVORITE_CACHE_TTL, RECENT_STREAMS, RECENT_STREAM_MAX_AGE,
+        is_allowed_discover_path, is_asset_unavailable_401, is_live_release,
+        is_permanent_album_error, parse_artist_releases, parse_discover_feed,
+        parse_discover_section_payloads, CatalogueManager, EntityFavorites, FavoriteTracks,
+        RecentStream, RecentStreams, FAVORITE_CACHE_TTL, RECENT_STREAMS, RECENT_STREAM_MAX_AGE,
     };
     use std::time::Instant;
 
@@ -3520,5 +4375,120 @@ mod tests {
         }))
         .unwrap();
         assert!(!allow_only.available);
+    }
+
+    #[test]
+    fn discover_path_validation_allows_only_expected_relative_paths() {
+        assert!(is_allowed_discover_path("home/pages/NEW_TRACK_SUGGESTIONS/view-all"));
+        assert!(is_allowed_discover_path(
+            "home/pages/BASED_ON_YOUR_INTERESTS_1/view-all?itemId=rock&rankingToken=123"
+        ));
+        assert!(is_allowed_discover_path("v1:pages/single-module-page/abc/1"));
+        assert!(!is_allowed_discover_path(""));
+        assert!(!is_allowed_discover_path("https://evil.example/foo"));
+        assert!(!is_allowed_discover_path("home/pages/../users/1"));
+        assert!(!is_allowed_discover_path("home/pages/foo bar"));
+    }
+
+    #[test]
+    fn parse_discover_feed_filters_sections_and_pins_deduped_artists_at_bottom() {
+        let page1 = serde_json::json!({
+            "items": [
+                {
+                    "moduleId": "SHORTCUT_LIST",
+                    "title": "Shortcuts",
+                    "items": [{"type": "ALBUM", "data": {"id": 99, "title": "Skip Me"}}]
+                },
+                {
+                    "moduleId": "BECAUSE_YOU_LISTENED_TO_ALBUM",
+                    "title": "Because you listened to",
+                    "items": [{"type": "ALBUM", "data": {"id": 98, "title": "Dropped"}}]
+                },
+                {
+                    "moduleId": "ALBUM_RECOMMENDATIONS",
+                    "title": "Albums you'll enjoy",
+                    "viewAll": "home/pages/ALBUM_RECOMMENDATIONS/view-all",
+                    "items": [
+                        {"type": "ALBUM", "data": {"id": 10, "title": "First Album", "artists": [{"name": "Artist A"}], "cover": "aa-bb"}},
+                        {"type": "ALBUM", "data": {"id": 10, "title": "Duplicate", "artists": [{"name": "Artist A"}]}}
+                    ]
+                },
+                {
+                    "moduleId": "NEW_TRACK_SUGGESTIONS",
+                    "title": "Recommended new tracks",
+                    "viewAll": "home/pages/NEW_TRACK_SUGGESTIONS/view-all",
+                    "items": [
+                        {"type": "TRACK", "data": {"id": 1, "title": "Fresh Song", "duration": 200, "artists": [{"id": 5, "name": "Singer"}]}}
+                    ]
+                }
+            ]
+        });
+        let page2 = serde_json::json!({
+            "items": [
+                {
+                    "moduleId": "BASED_ON_YOUR_INTERESTS_1",
+                    "title": "Rock & more",
+                    "viewAll": "home/pages/BASED_ON_YOUR_INTERESTS_1/view-all?itemId=rock",
+                    "items": [
+                        {"type": "ARTIST", "data": {"id": 7, "name": "Band One", "picture": "11-22"}},
+                        {"type": "ALBUM", "data": {"id": 55, "title": "Ignored Here"}}
+                    ]
+                },
+                {
+                    "moduleId": "BASED_ON_YOUR_INTERESTS_2",
+                    "title": "Pop & more",
+                    "viewAll": "home/pages/BASED_ON_YOUR_INTERESTS_2/view-all?itemId=pop",
+                    "items": [
+                        {"type": "ARTIST", "data": {"id": 7, "name": "Band One"}},
+                        {"type": "ARTIST", "data": {"id": 8, "name": "Band Two", "picture": "33-44"}}
+                    ]
+                }
+            ]
+        });
+
+        let sections = parse_discover_feed(&[page1, page2]);
+        assert_eq!(
+            sections.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec![
+                "NEW_TRACK_SUGGESTIONS",
+                "ALBUM_RECOMMENDATIONS",
+                "DISCOVER_ARTISTS"
+            ]
+        );
+        assert_eq!(sections[0].tracks.len(), 1);
+        assert_eq!(sections[1].albums.len(), 1);
+        assert_eq!(sections[2].artists.len(), 2);
+        assert_eq!(sections[2].view_all.len(), 2);
+    }
+
+    #[test]
+    fn parse_discover_section_payloads_filters_by_kind_and_deduplicates() {
+        let p1 = serde_json::json!({
+            "items": [
+                {"type": "ARTIST", "data": {"id": 1, "name": "One"}},
+                {"type": "ALBUM", "data": {"id": 2, "title": "Not an artist"}}
+            ]
+        });
+        let p2 = serde_json::json!({
+            "items": [
+                {"type": "ARTIST", "data": {"id": 1, "name": "One"}},
+                {"type": "ARTIST", "data": {"id": 3, "name": "Three"}}
+            ]
+        });
+        let section = parse_discover_section_payloads(
+            "DISCOVER_ARTISTS",
+            "Artists for you",
+            "artists",
+            &["home/pages/BASED_ON_YOUR_INTERESTS_1/view-all".into()],
+            &[p1, p2],
+        );
+        assert_eq!(
+            section
+                .artists
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1", "3"]
+        );
     }
 }

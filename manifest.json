@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "scorchedegg.tidalplayer",
   "name": "TIDAL Player",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "scorchedegg",
   "description": "Native Hi-Res lossless TIDAL music player for Omarchy — 24-bit/192 kHz FLAC straight to PipeWire and lossless Chromecast. Full library, search, synced lyrics, and keyboard-first control right from your bar.",
   "kinds": [

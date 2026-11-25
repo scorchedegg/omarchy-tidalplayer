@@ -1504,11 +1504,46 @@ Item {
   }
 
   // ---- Catalogue & Lyrics API Methods ---------------------------------------
+  // Custom mixes cached in memory alongside Discover so Music and Mixes open
+  // instantly once preloaded on panel open.
+  property var mixes: []
+  property double mixesFetchedAt: 0
+  property var mixesPending: []
+  readonly property int mixesCacheTtlMs: 20 * 60 * 1000
+
   function fetchMixes(cb) {
+    var fresh = root.mixes && root.mixes.length > 0
+      && (Date.now() - root.mixesFetchedAt) < root.mixesCacheTtlMs
+    if (fresh) {
+      if (typeof cb === "function") cb(root.mixes)
+      return
+    }
+    if (root.mixesPending.length > 0) {
+      if (typeof cb === "function") root.mixesPending.push(cb)
+      return
+    }
+    root.mixesPending = typeof cb === "function" ? [cb] : []
     rpc("library.mixes", {}, function(err, data) {
-      if (err) cb([])
-      else cb(data.mixes || [])
+      var waiting = root.mixesPending.slice()
+      root.mixesPending = []
+      var list = (!err && data && data.mixes && data.mixes.length !== undefined) ? data.mixes : []
+      if (list.length > 0) {
+        root.mixes = list
+        root.mixesFetchedAt = Date.now()
+      }
+      var result = list.length > 0 ? list : root.mixes
+      for (var i = 0; i < waiting.length; i++) waiting[i](result)
     })
+  }
+
+  // Warm Music (recent + mixes) and Search (discover) in the background when
+  // the panel opens so navigating to either page does not wait on TIDAL. Each
+  // helper short-circuits when its 20-minute cache is fresh or in flight.
+  function preloadPanelData() {
+    if (!root.alive || !root.loggedIn || !daemon.connected) return
+    if (!root.recentItems || root.recentItems.length === 0) root.refreshRecent()
+    root.fetchMixes()
+    root.fetchDiscover()
   }
 
   function fetchPlaylists(cb) {
@@ -1581,6 +1616,62 @@ Item {
       if (err) cb({ tracks: [], artists: [], albums: [], playlists: [] })
       else cb(data)
     }, 60000)
+  }
+
+  // ---- Discover cache -------------------------------------------------------
+  // Personalised pre-search sections kept in memory so revisiting Search paints
+  // immediately instead of flashing a loader on every `/` press.
+  property var discoverSections: []
+  property double discoverFetchedAt: 0
+  property var discoverPending: []
+  readonly property int discoverCacheTtlMs: 20 * 60 * 1000
+
+  function fetchDiscover(cb) {
+    var fresh = root.discoverSections && root.discoverSections.length > 0
+      && (Date.now() - root.discoverFetchedAt) < root.discoverCacheTtlMs
+    if (fresh) {
+      if (typeof cb === "function") cb(root.discoverSections)
+      return
+    }
+    if (root.discoverPending.length > 0) {
+      if (typeof cb === "function") root.discoverPending.push(cb)
+      return
+    }
+    root.discoverPending = typeof cb === "function" ? [cb] : []
+    rpc("discover", {}, function(err, data) {
+      var waiting = root.discoverPending.slice()
+      root.discoverPending = []
+      var sections = (!err && data && data.sections && data.sections.length !== undefined) ? data.sections : []
+      if (sections.length > 0) {
+        root.discoverSections = sections
+        root.discoverFetchedAt = Date.now()
+      }
+      var result = sections.length > 0 ? sections : root.discoverSections
+      for (var i = 0; i < waiting.length; i++) waiting[i](result)
+    }, 30000)
+  }
+
+  function fetchDiscoverSection(section, cb) {
+    if (!section) {
+      if (typeof cb === "function") cb(null)
+      return
+    }
+    var viewAll = []
+    if (section.view_all && section.view_all.length) {
+      for (var i = 0; i < section.view_all.length; i++) viewAll.push(String(section.view_all[i]))
+    }
+    rpc("discover.section", {
+      id: String(section.id || ""),
+      title: String(section.title || ""),
+      kind: String(section.kind || ""),
+      view_all: viewAll
+    }, function(err, data) {
+      if (err || !data || data.error) {
+        if (typeof cb === "function") cb(null)
+      } else if (typeof cb === "function") {
+        cb(data)
+      }
+    }, 30000)
   }
 
   // ---- Lyrics cache ---------------------------------------------------------
@@ -1798,7 +1889,7 @@ Item {
   function loadRecentSearches() {
     rpc("library.searches.recent", {}, function(err, data) {
       if (!err && data && data.searches) {
-        root.recentSearches = data.searches
+        root.recentSearches = data.searches.slice(0, 6)
       }
     })
   }
@@ -1813,7 +1904,7 @@ Item {
         updated.push(s)
       }
     }
-    root.recentSearches = updated.slice(0, 10)
+    root.recentSearches = updated.slice(0, 6)
 
     rpc("library.searches.recent.add", { query: q }, null, 15000)
   }
@@ -2368,8 +2459,7 @@ Item {
   }
 
   // No instance on the focused monitor (or focus unresolved): fall back to
-  // the first instance permitted on its monitor. A monitor-filtered widget is
-  // not allowed off its outputs, while `hideWhenPaused` still allows IPC open.
+  // the first instance permitted on its monitor.
   function fallbackMiniPlayer() {
     for (var i = 0; i < root.miniPlayers.length; i++) {
       var widget = root.miniPlayers[i]
@@ -2502,6 +2592,12 @@ Item {
     root.castTrackPending = false
     root.recentSearches = []
     root.recentItems = []
+    root.mixes = []
+    root.mixesFetchedAt = 0
+    root.mixesPending = []
+    root.discoverSections = []
+    root.discoverFetchedAt = 0
+    root.discoverPending = []
     root.artistArtCache = ({})
     root.lyricsCache = ({})
     root.lyricsCacheOrder = []
