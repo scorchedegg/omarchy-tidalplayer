@@ -183,7 +183,7 @@ Item {
 
   // Retry cover and backdrop images that stopped in Error while offline.
   function retryArtwork() {
-    artImg.retry()
+    coverStage.retry()
     if (backgroundArtwork.baseSource !== "" && backgroundArtwork.status === Image.Error) {
       backgroundRetryTimer.stop()
       backgroundArtwork.retrySeq++
@@ -612,15 +612,30 @@ Item {
     root.endLyricKeyboardNav()
   }
 
+  property bool coverPointerTracked: false
+  property real coverPointerX: 0
+  property real coverPointerY: 0
+
   HoverHandler {
     id: lyricPointerWatcher
     acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+    onHoveredChanged: {
+      if (!hovered) root.coverPointerTracked = false
+    }
     onPointChanged: {
       var p = point.position
       if (Math.abs(p.x - root.lastPointerX) > 0.5 || Math.abs(p.y - root.lastPointerY) > 0.5) {
         root.lastPointerX = p.x
         root.lastPointerY = p.y
         root.noteLyricPointerMotion()
+      }
+      if (hovered && !root.lyricsActive && !root.overlayOpen && coverStage.width > 0) {
+        var local = root.mapToItem(coverStage, p.x, p.y)
+        root.coverPointerX = local.x
+        root.coverPointerY = local.y
+        root.coverPointerTracked = true
+      } else {
+        root.coverPointerTracked = false
       }
     }
   }
@@ -814,46 +829,38 @@ Item {
     spacing: 12
 
     // Center Display Area: Album Art OR Clean Lyrics
+    // Sits below sibling rows (z: -1) while artwork is shown so cover effects
+    // (Halo rays, Vinyl aura, Pond ripples) can bleed softly underneath the
+    // header and track title without clipping at a square box.
     Item {
       Layout.fillWidth: true
       Layout.fillHeight: true
       Layout.bottomMargin: 4
+      z: root.lyricsActive ? 0 : -1
 
-      // State A: Square Album Artwork Card
-      Rectangle {
-        id: artContainer
+      // State A: Interactive Album Artwork Stage (click to cycle effects)
+      CoverStage {
+        id: coverStage
         anchors.top: parent.top
         anchors.horizontalCenter: parent.horizontalCenter
         width: Math.min(parent.width, parent.height)
         height: width
-        radius: 2
-        color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.08)
-        border.width: 1
-        border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.14)
         visible: !root.lyricsActive
-
-        AnimatedArtwork {
-          id: artImg
-          anchors.fill: parent
-          radius: 2
-          borderWidth: 1
-          borderColor: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.14)
-          source: root.svc ? root.svc.artUrl : ""
-          videoSource: root.svc ? String(root.svc.videoUrl || "") : ""
-          active: root.videoActive && !root.lyricsActive
-          playing: root.svc ? root.svc.playing : false
-          sourceSize.width: 512
-          sourceSize.height: 512
-          visible: source !== "" || videoSource !== ""
+        source: root.svc ? root.svc.artUrl : ""
+        videoSource: root.svc ? String(root.svc.videoUrl || "") : ""
+        active: root.videoActive && !root.lyricsActive
+        playing: root.svc ? root.svc.playing : false
+        casting: root.svc ? root.svc.castActive : false
+        foreground: root.foreground
+        accent: Color.accent
+        fontFamily: root.fontFamily
+        effectIndex: root.svc ? root.svc.coverEffectIndex : 0
+        onEffectCycled: function(nextIndex) {
+          if (root.svc) root.svc.coverEffectIndex = nextIndex
         }
-
-        TidalLogo {
-          anchors.centerIn: parent
-          size: 64
-          color: root.foreground
-          faint: true
-          visible: !artImg.showingArtwork
-        }
+        pointerTracked: root.coverPointerTracked && !root.overlayOpen
+        pointerX: root.coverPointerX
+        pointerY: root.coverPointerY
       }
 
       // State B: Clean Large Lyrics Display (matches lyrics.png)

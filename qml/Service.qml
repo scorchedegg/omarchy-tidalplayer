@@ -200,6 +200,8 @@ Item {
     return []
   }
   readonly property string albumId: displayTrack && displayTrack.album_id ? String(displayTrack.album_id) : ""
+  // Selected Now Playing cover effect index (session-persisted across face switches).
+  property int coverEffectIndex: 0
   property real apiDuration: 0
   readonly property real length: optimisticTrack
     ? Number(optimisticTrack.duration || 0)
