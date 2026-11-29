@@ -196,10 +196,10 @@ fn decode<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
 
 /// One status snapshot. `include_position` is false for pushed events: the
 /// client already gets a 100 ms playhead from MPRIS, and a position in the
-/// snapshot would make every publisher tick look like a change.
-/// `fetch_favorite` is false for pushed events too, so a cold favourites cache
-/// cannot delay a badge event on a TIDAL request.
-pub async fn status_json(state: &AppState, include_position: bool, fetch_favorite: bool) -> Value {
+/// snapshot would make every publisher tick look like a change. A cold
+/// favourites cache is primed in the background so `status` never blocks on
+/// TIDAL while offline.
+pub async fn status_json(state: &AppState, include_position: bool) -> Value {
     let mut track = state.queue.get_current_track().await;
     if let Some(current) = track.as_mut() {
         state.catalogue.enrich_video_url(current);
@@ -273,10 +273,12 @@ pub async fn status_json(state: &AppState, include_position: bool, fetch_favorit
     };
 
     let favorite = if let Some(ref t) = track {
-        if fetch_favorite {
-            Some(state.catalogue.is_track_favorited(&t.id).await)
-        } else {
-            state.catalogue.favorite_cached(&t.id).await
+        match state.catalogue.favorite_cached(&t.id).await {
+            Some(fav) => Some(fav),
+            None => {
+                state.catalogue.prime_favorites();
+                None
+            }
         }
     } else {
         Some(false)
@@ -1126,7 +1128,7 @@ async fn clear_recent_searches(state: &AppState) -> Value {
 /// existing `{ "error": ... }` result shape so the UI can show partial data.
 pub async fn dispatch(state: &AppState, method: &str, params: Value) -> Result<Value, String> {
     let result = match method {
-        "status" => status_json(state, true, true).await,
+        "status" => status_json(state, true).await,
         "playback.action" => handle_action(state, decode(params)?).await,
         "playback.play" => handle_play(state, decode(params)?).await,
         "queue.get" => get_queue(state).await,

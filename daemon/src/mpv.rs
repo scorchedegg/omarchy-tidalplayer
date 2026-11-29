@@ -207,6 +207,11 @@ struct Shared {
     // an mpv process restart).
     stream_stale: AtomicBool,
     refresh_in_flight: AtomicBool,
+    // Set when a wake refresh arrives while another refresh (typically an
+    // earlier wake that is about to cancel on the new `sleep_epoch`) still
+    // holds `refresh_in_flight`. The finishing task re-runs a wake restore
+    // instead of dropping the newer wake on the floor.
+    pending_wake_refresh: AtomicBool,
     refresh_tx: mpsc::UnboundedSender<()>,
     on_eos_tx: mpsc::UnboundedSender<()>,
     /// Fired after every successful stream load and preloaded promotion with
@@ -225,6 +230,10 @@ struct Shared {
     // it to abort instead of loading a URL into a player that is about to be
     // stopped again (an aborted suspend emits a resume just like a real wake).
     sleep_epoch: AtomicU64,
+    // Wakes any in-flight wake refresh waiting on HTTP or backoff as soon as
+    // `sleep_epoch` bumps, so it cancels immediately instead of holding
+    // `refresh_in_flight` across the next suspend/resume cycle.
+    sleep_notify: tokio::sync::Notify,
     pause_generation: AtomicU64,
     paused_at: parking_lot::RwLock<Option<Instant>>,
     eos_signaled: AtomicBool,
@@ -499,6 +508,7 @@ impl MpvPlayer {
             play_after_refresh: AtomicBool::new(false),
             stream_stale: AtomicBool::new(false),
             refresh_in_flight: AtomicBool::new(false),
+            pending_wake_refresh: AtomicBool::new(false),
             refresh_tx,
             on_eos_tx,
             stream_started_tx,
@@ -507,6 +517,7 @@ impl MpvPlayer {
             stall_reported: AtomicBool::new(false),
             sleep_generation: AtomicU64::new(0),
             sleep_epoch: AtomicU64::new(0),
+            sleep_notify: tokio::sync::Notify::new(),
             pause_generation: AtomicU64::new(0),
             paused_at: parking_lot::RwLock::new(None),
             eos_signaled: AtomicBool::new(false),
@@ -1273,6 +1284,53 @@ impl MpvPlayer {
         self.shared.refresh_in_flight.store(false, Ordering::SeqCst);
     }
 
+    pub fn mark_wake_refresh_pending(&self) {
+        self.shared
+            .pending_wake_refresh
+            .store(true, Ordering::SeqCst);
+    }
+
+    pub fn take_wake_refresh_pending(&self) -> bool {
+        self.shared
+            .pending_wake_refresh
+            .swap(false, Ordering::SeqCst)
+    }
+
+    /// Releases `refresh_in_flight`, unless a wake refresh arrived while this
+    /// task held it. Returns `true` when the caller still owns
+    /// `refresh_in_flight` and must run the queued wake refresh next.
+    pub fn finish_or_reclaim_wake_refresh(&self) -> bool {
+        if self.shared.pending_wake_refresh.swap(false, Ordering::SeqCst) {
+            return true;
+        }
+        self.shared.refresh_in_flight.store(false, Ordering::SeqCst);
+        // A wake that lost `begin_stream_refresh` right before our store will
+        // have set `pending_wake_refresh`. Reclaim the slot if nobody else
+        // picked it up so the wake is never lost.
+        if self.shared.pending_wake_refresh.load(Ordering::SeqCst)
+            && !self.shared.refresh_in_flight.swap(true, Ordering::SeqCst)
+        {
+            if self.shared.pending_wake_refresh.swap(false, Ordering::SeqCst) {
+                return true;
+            }
+            self.shared.refresh_in_flight.store(false, Ordering::SeqCst);
+        }
+        false
+    }
+
+    /// Resolves as soon as `sleep_epoch` moves past `expected_epoch`.
+    pub async fn wait_sleep_epoch_change(&self, expected_epoch: u64) {
+        loop {
+            let notified = self.shared.sleep_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.sleep_epoch() != expected_epoch {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub fn refresh_failed(&self) {
         *self.shared.preloaded.write() = None;
         *self.shared.pending_seek.write() = None;
@@ -1314,6 +1372,7 @@ impl MpvPlayer {
         // Supersede any stream refresh still waiting on TIDAL: its URL would
         // land in a player that this teardown is about to stop.
         self.shared.sleep_epoch.fetch_add(1, Ordering::SeqCst);
+        self.shared.sleep_notify.notify_waiters();
         if had_playback {
             *self.shared.saved_sleep_position.write() = Some(position);
             info!("Saved playback position before sleep: {:.2}s", position);
@@ -1404,8 +1463,17 @@ impl MpvPlayer {
         *self.shared.preloaded.write() = None;
         *self.shared.current_uri.write() = None;
         *self.shared.duration.write() = 0.0;
-        *self.shared.state.write() = PlaybackState::Stopped;
-        self.shared.clear_paused();
+        let parked_paused = preserve_play_intent
+            && self.shared.saved_sleep_position.read().is_some()
+            && *self.shared.state.read() == PlaybackState::Paused;
+        *self.shared.state.write() = if parked_paused {
+            PlaybackState::Paused
+        } else {
+            PlaybackState::Stopped
+        };
+        if !parked_paused {
+            self.shared.clear_paused();
+        }
         self.shared.mark_persist_dirty();
 
         let client = self.spawn_ipc()?;
@@ -1651,6 +1719,33 @@ impl Drop for MpvPlayer {
     }
 }
 
+/// Maps one mpv property poll into the daemon's playback state.
+///
+/// Pre-sleep teardown and wake resume stop mpv while parking the playhead in
+/// `saved_sleep_position` and setting `Paused`. Keep that parked state until a
+/// stream loads (or the user stops) instead of flipping to `Stopped` on the
+/// next poll, which makes MPRIS zero the playhead.
+fn next_state_from_poll(
+    current: PlaybackState,
+    has_parked_position: bool,
+    idle: Option<bool>,
+    pause: Option<bool>,
+) -> Option<PlaybackState> {
+    if idle == Some(true) {
+        if current == PlaybackState::Paused && has_parked_position {
+            Some(PlaybackState::Paused)
+        } else {
+            Some(PlaybackState::Stopped)
+        }
+    } else if pause == Some(true) {
+        Some(PlaybackState::Paused)
+    } else if pause == Some(false) {
+        Some(PlaybackState::Playing)
+    } else {
+        None
+    }
+}
+
 fn poll_client(shared: &Shared, client: &mut MpvIpc) -> Result<(), String> {
     let time = client
         .get_property("time-pos")?
@@ -1722,13 +1817,12 @@ fn poll_client(shared: &Shared, client: &mut MpvIpc) -> Result<(), String> {
         return Ok(());
     }
 
-    let next = if idle == Some(true) {
-        PlaybackState::Stopped
-    } else if pause == Some(true) {
-        PlaybackState::Paused
-    } else if pause == Some(false) {
-        PlaybackState::Playing
-    } else {
+    let Some(next) = next_state_from_poll(
+        *shared.state.read(),
+        shared.saved_sleep_position.read().is_some(),
+        idle,
+        pause,
+    ) else {
         return Ok(());
     };
 
@@ -2934,5 +3028,60 @@ Streams:
             Some("owner".to_string())
         );
         player.stop().unwrap();
+    }
+
+    #[test]
+    fn idle_mpv_keeps_parked_paused_state_after_sleep() {
+        assert_eq!(
+            next_state_from_poll(PlaybackState::Paused, true, Some(true), Some(true)),
+            Some(PlaybackState::Paused),
+            "parked sleep position must not flip to Stopped while mpv is idle"
+        );
+        assert_eq!(
+            next_state_from_poll(PlaybackState::Paused, false, Some(true), Some(true)),
+            Some(PlaybackState::Stopped),
+            "explicit stop clears the parked position, so idle reports Stopped"
+        );
+        assert_eq!(
+            next_state_from_poll(PlaybackState::Playing, false, Some(true), Some(false)),
+            Some(PlaybackState::Stopped)
+        );
+        assert_eq!(
+            next_state_from_poll(PlaybackState::Stopped, true, Some(true), Some(true)),
+            Some(PlaybackState::Stopped),
+            "startup parked state stays Stopped until Play"
+        );
+    }
+
+    #[test]
+    fn back_to_back_wake_reclaims_the_refresh_slot_instead_of_dropping() {
+        let player = player();
+        assert!(player.begin_stream_refresh());
+        // A second wake arrives while the first refresh is still winding down.
+        assert!(!player.begin_stream_refresh());
+        player.mark_wake_refresh_pending();
+        // When the first refresh exits, it reclaims the slot to run the newer wake.
+        assert!(player.finish_or_reclaim_wake_refresh());
+        // The second run finishes with nothing else queued and releases the slot.
+        assert!(!player.finish_or_reclaim_wake_refresh());
+        assert!(player.begin_stream_refresh());
+        player.end_stream_refresh();
+    }
+
+    #[tokio::test]
+    async fn sleep_epoch_waiter_wakes_immediately_on_prepare_for_sleep() {
+        let player = Arc::new(player());
+        let epoch = player.sleep_epoch();
+        let waiter_player = Arc::clone(&player);
+        let waiter = tokio::spawn(async move {
+            waiter_player.wait_sleep_epoch_change(epoch).await;
+        });
+        tokio::task::yield_now().await;
+        let token = player.sleep_token();
+        player.begin_prepare_for_sleep(token);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("sleep_epoch waiter must wake promptly on pre-sleep teardown")
+            .unwrap();
     }
 }

@@ -81,6 +81,8 @@ Item {
     // Cast discovery is on-demand: a sweep when the panel opens, plus the
     // explicit Refresh row in the sheet.
     if (root.svc) {
+      root.svc.refreshStatus()
+      root.svc.retryArtwork()
       root.svc.refreshCastDevices(true)
       root.svc.preloadPanelData()
     }

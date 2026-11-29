@@ -15,6 +15,7 @@ Item {
     root.alive = false
     lyricsNotchTimer.stop()
     lyricSeekHoldTimer.stop()
+    backgroundRetryTimer.stop()
   }
 
   property var svc: null
@@ -180,8 +181,20 @@ Item {
     }
   }
 
+  // Retry cover and backdrop images that stopped in Error while offline.
+  function retryArtwork() {
+    artImg.retry()
+    if (backgroundArtwork.baseSource !== "" && backgroundArtwork.status === Image.Error) {
+      backgroundRetryTimer.stop()
+      backgroundArtwork.retrySeq++
+    }
+  }
+
   Connections {
     target: root.svc
+    function onArtRetryGenerationChanged() {
+      if (root.alive) root.retryArtwork()
+    }
     function onCurrentTrackIdChanged() {
       if (root.lyricsActive && root.visible) root.reloadLyrics()
     }
@@ -665,7 +678,15 @@ Item {
     Image {
       id: backgroundArtwork
       anchors.fill: parent
-      source: root.svc ? root.svc.artUrl : ""
+      readonly property string baseSource: root.svc ? root.svc.artUrl : ""
+      readonly property int maxRetries: 20
+      property int retrySeq: 0
+      source: {
+        if (baseSource === "" || retrySeq === 0) return baseSource
+        var remote = baseSource.indexOf("http://") === 0 || baseSource.indexOf("https://") === 0
+        if (!remote) return baseSource
+        return baseSource + (baseSource.indexOf("?") === -1 ? "?" : "&") + "retry=" + retrySeq
+      }
       fillMode: Image.PreserveAspectCrop
       sourceSize.width: 760
       sourceSize.height: 980
@@ -673,12 +694,30 @@ Item {
       visible: false
       layer.enabled: true
       property string lastReadySource: ""
+      onBaseSourceChanged: {
+        backgroundRetryTimer.stop()
+        retrySeq = 0
+        if (baseSource === "") lastReadySource = ""
+      }
       onStatusChanged: {
-        if (status === Image.Ready) lastReadySource = source
+        if (status === Image.Ready) {
+          lastReadySource = String(backgroundArtwork.source)
+          backgroundRetryTimer.stop()
+        } else if (status === Image.Error) {
+          if (retrySeq < maxRetries) {
+            backgroundRetryTimer.interval = Math.min(1000 * Math.pow(2, retrySeq), 30000)
+            backgroundRetryTimer.restart()
+          } else {
+            lastReadySource = ""
+          }
+        }
       }
-      onSourceChanged: {
-        if (source === "") lastReadySource = ""
-      }
+    }
+
+    Timer {
+      id: backgroundRetryTimer
+      repeat: false
+      onTriggered: if (root.alive) backgroundArtwork.retrySeq++
     }
 
     // Keep the last blurred backdrop on screen while the next cover loads;

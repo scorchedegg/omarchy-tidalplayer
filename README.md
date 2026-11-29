@@ -1,16 +1,14 @@
+![TIDAL Player for Omarchy](docs/media/hero.png)
+
 # TIDAL Player for Omarchy
 
-**True Hi-Res lossless TIDAL, native to your Omarchy bar.**
+**True Hi-Res lossless TIDAL music streaming, native to your Omarchy bar.**
 
 Stream up to 24-bit/192 kHz FLAC straight to PipeWire — or cast losslessly to Chromecast devices — without an Electron window or browser tab in sight. A lightweight Rust daemon drives playback, MPRIS, and casting while the entire interface lives natively in your Omarchy shell and adapts live to your theme.
 
-| Now Playing *(Tokyo Night)* | Music Library *(Rose Pine)* | Artist Page *(Retro 82)* |
-| :---: | :---: | :---: |
-| ![Now Playing](docs/media/now-playing.png) | ![Music Library](docs/media/music.png) | ![Artist Page](docs/media/artist.png) |
-
 ## Highlights
 
-- **Hi-Res Lossless to PipeWire** — Streams up to 24-bit/192 kHz FLAC via a supervised `mpv` backend with next-track preloading for instant gapless skips, in-memory seeking, persistent playhead state, and automatic stream recovery across suspend/resume.
+- **Hi-Res Lossless to PipeWire** — Streams up to 24-bit/192 kHz FLAC via a supervised mpv backend with next-track preloading for instant gapless skips, in-memory seeking, persistent playhead state, and automatic stream recovery across suspend/resume.
 - **Lossless Chromecast Streaming** — Cast directly to Chromecast, Google TV, and speaker groups with zero transcoding (direct DASH manifest handoff), live device volume sync, and seamless playback hand-off back to your desktop.
 - **Complete Native UI** — Now Playing with animated covers and blurred glass backdrops, click-to-seek synced lyrics, play queue, library browser (Tracks, Artists, Playlists, Albums, Recently Played, Mixes), universal search, artist discographies and bios, and inline playlist editing — all styled live with your active Omarchy theme.
 - **Bar Widget & Volume OSD** — Compact track info and artwork right in your bar. Scroll to adjust volume (up to 150% locally) with a dedicated TIDAL volume toast, `Ctrl`+scroll to seek, middle-click to play/pause, and use mouse back/forward to skip tracks.
@@ -21,7 +19,7 @@ Stream up to 24-bit/192 kHz FLAC straight to PipeWire — or cast losslessly to 
 
 - [Omarchy](https://omarchy.org/) 4+ (Quickshell)
 - A paid TIDAL subscription
-- PipeWire and `mpv`
+- PipeWire and mpv
 
 ## Install
 

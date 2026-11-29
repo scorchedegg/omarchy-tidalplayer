@@ -71,6 +71,7 @@ Item {
         root.refreshQueue()
         root.refreshCastDevices(false)
         root.loadRecentSearches()
+        root.retryArtwork()
       } else {
         root.statusLoaded = false
         castSpinTimer.stop()
@@ -237,6 +238,9 @@ Item {
       // taken before the device stopped or started; the daemon's status
       // snapshot is the only authoritative cast playhead (see castPositionTimer).
       if (root.castActive) return
+      // Quickshell zeros `player.position` while MPRIS reports Stopped even
+      // when the daemon holds a parked playhead; let `refreshStatus` own it.
+      if (root.player.playbackState === MprisPlaybackState.Stopped) return
       var diff = Math.abs(root.player.position - root.position)
       if (Date.now() >= root.playbackSyncBlockedUntil && diff > 1.5) {
         root.anchorPosition(root.player.position)
@@ -247,7 +251,8 @@ Item {
       root.resolvePendingTransport()
       if (Date.now() >= root.playbackSyncBlockedUntil) {
         root.apiState = (root.player && root.player.isPlaying) ? "Playing" : "Paused"
-        if (root.player && root.player.positionSupported && !root.castActive) {
+        if (root.player && root.player.positionSupported && !root.castActive
+            && root.player.playbackState !== MprisPlaybackState.Stopped) {
           root.anchorPosition(root.player.position)
         } else {
           root.anchorPosition(root.position)
@@ -260,7 +265,8 @@ Item {
       root.resolvePendingTransport()
       if (Date.now() >= root.playbackSyncBlockedUntil) {
         root.apiState = (root.player && root.player.isPlaying) ? "Playing" : "Paused"
-        if (root.player && root.player.positionSupported && !root.castActive) {
+        if (root.player && root.player.positionSupported && !root.castActive
+            && root.player.playbackState !== MprisPlaybackState.Stopped) {
           root.anchorPosition(root.player.position)
         } else {
           root.anchorPosition(root.position)
@@ -467,12 +473,22 @@ Item {
 
   onUpcomingTracksChanged: root.prefetchArtistArt()
 
-  // Warm Qt's image cache for the next few covers so a skip renders the new
-  // artwork immediately instead of starting its download in view.
+  // Bumped on panel open, daemon reconnect and transport transitions so cover
+  // images that gave up while offline retry immediately once connectivity is
+  // back. `retry()` is a no-op on already-loaded images.
+  property int artRetryGeneration: 0
+  function retryArtwork() {
+    root.artRetryGeneration++
+  }
+
+  // Warm Qt's image cache for the current and next few covers so a skip
+  // renders the new artwork immediately and monitor hotplugs/wakes (which
+  // recreate per-screen bar widgets and panels) keep the current cover pinned
+  // in cache.
   readonly property var preloadArtUrls: {
     var upcoming = root.upcomingTracks
     var urls = []
-    for (var i = 1; i < upcoming.length; i++) {
+    for (var i = 0; i < upcoming.length; i++) {
       var url = String(upcoming[i].art_url || "")
       if (url && urls.indexOf(url) === -1) urls.push(url)
     }
@@ -757,9 +773,11 @@ Item {
       }
     }
     if (syncPlayback) {
+      var prevApiState = root.apiState
       var incomingTrackId = data.track ? String(data.track.id || "") : ""
       root.optimisticTrack = null
       if (data.state) root.apiState = data.state
+      if (data.state && data.state !== prevApiState) root.retryArtwork()
       if (data.track) {
         root.apiTrack = root.plainTrack(data.track)
         if (data.track.id) root.currentTrackId = String(data.track.id)

@@ -127,7 +127,7 @@ async fn publish_events(state: AppState) {
         }
         last_queue_revision = Some(revision);
 
-        let status = status_json(&state, false, false).await;
+        let status = status_json(&state, false).await;
         if last_status.as_ref() != Some(&status) {
             let _ = state.events.send(Event::Status(status.clone()));
             last_status = Some(status);

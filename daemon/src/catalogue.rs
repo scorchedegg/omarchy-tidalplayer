@@ -19,6 +19,10 @@ const VIDEO_COVER_SIZE: u32 = 640;
 const FAVORITE_CACHE_TTL: Duration = Duration::from_secs(180);
 const DISCOVER_CACHE_TTL: Duration = Duration::from_secs(20 * 60);
 const DISCOVER_SECTION_CACHE_LIMIT: usize = 16;
+/// Cooldown after a transient network failure in background metadata priming
+/// (animated covers, favourites) so offline periods do not loop requests on
+/// every 200 ms status tick.
+const BACKGROUND_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// The user's whole favourite-track list, fetched once. `/status` and every
 /// transport action ask for the current track's favourite flag; a per-track
@@ -213,6 +217,10 @@ pub struct CatalogueManager {
     /// Single-flight guard for the favourite-list fetch above, so a burst of
     /// status/action calls does not launch a TIDAL request each.
     favorite_fetch: tokio::sync::Mutex<()>,
+    /// Cooldown & in-flight flag for background favourite priming from status
+    /// snapshots, so an offline wake never blocks `status` RPCs or spams TIDAL.
+    favorite_priming: Mutex<bool>,
+    favorite_retry_after: Mutex<Option<Instant>>,
     /// `{uid}:{kind}` -> that user's favourite albums/artists/playlists for
     /// the kind. `entity_fetch` single-flights the list fetch.
     entity_favorites: Mutex<HashMap<String, EntityFavorites>>,
@@ -225,6 +233,9 @@ pub struct CatalogueManager {
     /// album has no animated artwork, so the album lookup is not repeated.
     video_cover_cache: Mutex<HashMap<String, Option<String>>>,
     video_cover_pending: Mutex<HashSet<String>>,
+    /// Per-album cooldown after transient network failures, so the 200 ms
+    /// status publisher does not hammer `/albums/{id}` while offline.
+    video_cover_retry_after: Mutex<HashMap<String, Instant>>,
     /// artist_id -> avatar URL (None = no picture). The now-playing header
     /// asks for an avatar on every track change, so a TIDAL lookup per request
     /// would add a network round trip to each skip.
@@ -377,11 +388,14 @@ impl CatalogueManager {
             http,
             favorite_tracks: Mutex::new(None),
             favorite_fetch: tokio::sync::Mutex::new(()),
+            favorite_priming: Mutex::new(false),
+            favorite_retry_after: Mutex::new(None),
             entity_favorites: Mutex::new(HashMap::new()),
             entity_fetch: tokio::sync::Mutex::new(()),
             fans_cache: Mutex::new(HashMap::new()),
             video_cover_cache: Mutex::new(HashMap::new()),
             video_cover_pending: Mutex::new(HashSet::new()),
+            video_cover_retry_after: Mutex::new(HashMap::new()),
             artist_image_cache: Mutex::new(HashMap::new()),
             recent_streams: RecentStreams::default(),
             discover_cache: Mutex::new(None),
@@ -456,6 +470,26 @@ impl CatalogueManager {
         self.prime_album_video_cover(album_id);
     }
 
+    fn video_cover_in_cooldown(&self, album_id: &str, now: Instant) -> bool {
+        self.video_cover_retry_after
+            .lock()
+            .ok()
+            .and_then(|map| map.get(album_id).copied())
+            .is_some_and(|until| now < until)
+    }
+
+    fn note_video_cover_transient_failure(&self, album_id: &str, now: Instant) {
+        if let Ok(mut map) = self.video_cover_retry_after.lock() {
+            map.retain(|_, until| *until > now);
+            if map.len() >= 256 {
+                if let Some(oldest) = map.keys().next().cloned() {
+                    map.remove(&oldest);
+                }
+            }
+            map.insert(album_id.to_string(), now + BACKGROUND_RETRY_COOLDOWN);
+        }
+    }
+
     fn prime_album_video_cover(self: &Arc<Self>, album_id: &str) {
         {
             let Ok(cache) = self.video_cover_cache.lock() else {
@@ -464,6 +498,9 @@ impl CatalogueManager {
             if cache.contains_key(album_id) {
                 return;
             }
+        }
+        if self.video_cover_in_cooldown(album_id, Instant::now()) {
+            return;
         }
         {
             let Ok(mut pending) = self.video_cover_pending.lock() else {
@@ -484,12 +521,16 @@ impl CatalogueManager {
                 )),
                 // Permanent regional/missing album errors (404/403) will keep
                 // failing on every status poll unless cached as no-cover; leave
-                // transient failures uncached so a later poll can retry.
+                // transient failures uncached behind a cooldown so a later poll
+                // retries once connectivity returns without spamming offline.
                 Err(ref err) if is_permanent_album_error(err) => Some(None),
                 Err(_) => None,
             };
 
             if let Some(cover) = resolved {
+                if let Ok(mut map) = manager.video_cover_retry_after.lock() {
+                    map.remove(&album_id);
+                }
                 if let Ok(mut cache) = manager.video_cover_cache.lock() {
                     if cache.len() >= 256 {
                         if let Some(oldest) = cache.keys().next().cloned() {
@@ -498,6 +539,8 @@ impl CatalogueManager {
                     }
                     cache.insert(album_id.clone(), cover);
                 }
+            } else {
+                manager.note_video_cover_transient_failure(&album_id, Instant::now());
             }
             if let Ok(mut pending) = manager.video_cover_pending.lock() {
                 pending.remove(&album_id);
@@ -1232,6 +1275,9 @@ impl CatalogueManager {
         if let Ok(mut cache) = self.favorite_tracks.lock() {
             *cache = None;
         }
+        if let Ok(mut retry) = self.favorite_retry_after.lock() {
+            *retry = None;
+        }
         if let Ok(mut cache) = self.entity_favorites.lock() {
             cache.clear();
         }
@@ -1243,6 +1289,9 @@ impl CatalogueManager {
         }
         if let Ok(mut cache) = self.video_cover_pending.lock() {
             cache.clear();
+        }
+        if let Ok(mut retry) = self.video_cover_retry_after.lock() {
+            retry.clear();
         }
         if let Ok(mut cache) = self.artist_image_cache.lock() {
             cache.clear();
@@ -1303,24 +1352,65 @@ impl CatalogueManager {
         self.cached_track_favorite(uid, track_id)
     }
 
-    pub async fn is_track_favorited(&self, track_id: &str) -> bool {
-        let uid = {
-            let tokens = self.auth.tokens.read().await;
-            tokens.user_id
-        };
-        if uid == 0 {
-            return false;
+    /// Refreshes the user's favourite-track set in the background so `status`
+    /// RPCs stay sub-millisecond even when the cache is cold after wake and the
+    /// network is still down. Once the fetch lands, `publish_events` picks up
+    /// the cached flag and pushes it to the UI.
+    pub fn prime_favorites(self: &Arc<Self>) {
+        if self
+            .favorite_retry_after
+            .lock()
+            .ok()
+            .and_then(|retry| *retry)
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return;
         }
-        if let Some(favorited) = self.cached_track_favorite(uid, track_id) {
-            return favorited;
+        {
+            let Ok(mut priming) = self.favorite_priming.lock() else {
+                return;
+            };
+            if *priming {
+                return;
+            }
+            *priming = true;
         }
 
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            struct PrimeGuard(Arc<CatalogueManager>);
+            impl Drop for PrimeGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut priming) = self.0.favorite_priming.lock() {
+                        *priming = false;
+                    }
+                }
+            }
+            let _guard = PrimeGuard(Arc::clone(&manager));
+            let uid = {
+                let tokens = manager.auth.tokens.read().await;
+                tokens.user_id
+            };
+            if uid == 0 || manager.cached_track_favorite(uid, "").is_some() {
+                return;
+            }
+            if manager.fetch_favorite_tracks(uid).await {
+                if let Ok(mut retry) = manager.favorite_retry_after.lock() {
+                    *retry = None;
+                }
+            } else if let Ok(mut retry) = manager.favorite_retry_after.lock() {
+                *retry = Some(Instant::now() + BACKGROUND_RETRY_COOLDOWN);
+            }
+        });
+    }
+
+    async fn fetch_favorite_tracks(&self, uid: u64) -> bool {
         // A skip burst asks about a run of different tracks at once. Fetch
         // the list once: waiters re-check the cache after the winner stores
         // it instead of each starting another TIDAL request.
         let _fetch = self.favorite_fetch.lock().await;
-        if let Some(favorited) = self.cached_track_favorite(uid, track_id) {
-            return favorited;
+        if self.cached_track_favorite(uid, "").is_some() {
+            return true;
         }
 
         let mut ids = HashSet::new();
@@ -1360,6 +1450,23 @@ impl CatalogueManager {
                 ids,
                 fetched_at: Instant::now(),
             });
+        }
+        true
+    }
+
+    pub async fn is_track_favorited(&self, track_id: &str) -> bool {
+        let uid = {
+            let tokens = self.auth.tokens.read().await;
+            tokens.user_id
+        };
+        if uid == 0 {
+            return false;
+        }
+        if let Some(favorited) = self.cached_track_favorite(uid, track_id) {
+            return favorited;
+        }
+        if !self.fetch_favorite_tracks(uid).await {
+            return false;
         }
         self.cached_track_favorite(uid, track_id).unwrap_or(false)
     }
@@ -4490,5 +4597,25 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["1", "3"]
         );
+    }
+
+    #[test]
+    fn transient_video_cover_failure_enters_cooldown_and_clears_on_cache_reset() {
+        use super::{AuthManager, BACKGROUND_RETRY_COOLDOWN};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let auth = Arc::new(AuthManager::new());
+        let catalogue = CatalogueManager::new(auth);
+        let now = Instant::now();
+        assert!(!catalogue.video_cover_in_cooldown("382846487", now));
+        catalogue.note_video_cover_transient_failure("382846487", now);
+        assert!(catalogue.video_cover_in_cooldown("382846487", now + Duration::from_secs(5)));
+        assert!(!catalogue.video_cover_in_cooldown(
+            "382846487",
+            now + BACKGROUND_RETRY_COOLDOWN + Duration::from_secs(1)
+        ));
+        catalogue.clear_cache();
+        assert!(!catalogue.video_cover_in_cooldown("382846487", now));
     }
 }

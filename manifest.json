@@ -18,40 +18,22 @@
     "description": "TIDAL Player now-playing with transport controls, stream quality, and mini player",
     "category": "Media",
     "allowMultiple": false,
-    "defaultSection": "center",
+    "defaultSection": "right",
     "defaults": {
-      "showQualityBadge": false,
       "maxLabelWidth": 180,
       "showLabel": true,
-      "hideWhenPaused": false,
-      "animatedArtwork": true,
       "monitors": ""
     },
     "schema": [
       {
         "key": "showLabel",
         "type": "bool",
-        "label": "Show track title"
-      },
-      {
-        "key": "showQualityBadge",
-        "type": "bool",
-        "label": "Show quality badge"
+        "label": "Show track name & artist"
       },
       {
         "key": "maxLabelWidth",
         "type": "int",
         "label": "Max label width (px)"
-      },
-      {
-        "key": "hideWhenPaused",
-        "type": "bool",
-        "label": "Hide when paused"
-      },
-      {
-        "key": "animatedArtwork",
-        "type": "bool",
-        "label": "Animate album artwork"
       },
       {
         "key": "monitors",

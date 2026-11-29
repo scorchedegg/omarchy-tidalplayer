@@ -198,43 +198,76 @@ pub async fn refresh_current_stream(
     after_wake: bool,
     playback_error: &Arc<RwLock<Option<PlaybackError>>>,
 ) -> Result<(), String> {
-    struct RefreshGuard(Arc<MpvPlayer>);
+    struct RefreshGuard {
+        player: Arc<MpvPlayer>,
+        active: bool,
+    }
     impl Drop for RefreshGuard {
         fn drop(&mut self) {
-            self.0.end_stream_refresh();
+            if self.active {
+                self.player.end_stream_refresh();
+            }
         }
     }
 
     if !player.begin_stream_refresh() {
-        // Another refresh is already running; it will pick up any play
-        // request recorded while it was in flight.
+        // Another refresh is already running. If this is a wake restore, the
+        // running task may be an older wake's backoff about to cancel on the
+        // new `sleep_epoch`, so record that a fresh wake refresh is still
+        // needed instead of dropping it.
+        if after_wake {
+            player.mark_wake_refresh_pending();
+        }
         return Ok(());
     }
-    let _refresh_guard = RefreshGuard(Arc::clone(player));
-    let result =
-        do_refresh_current_stream(player, queue, catalogue, playback_command_lock, after_wake)
-            .await;
-    match &result {
-        // A successful refresh supersedes any error the user has seen.
-        Ok(RefreshOutcome::Loaded) => *playback_error.write().await = None,
-        // Superseded by the user or by a new sleep. That is not a failure, and
-        // the action that superseded it owns the state now.
-        Ok(RefreshOutcome::Cancelled) => {}
-        Err(e) => {
-            player.refresh_failed();
-            // Wake and automatic retries both end here. Report the failure to
-            // the UI instead of only logging it, or a dead audio server looks
-            // like a silent no-op.
-            if let Some(track) = queue.get_current_track().await {
-                // The URL may have come from the recent-stream cache; drop it
-                // so the next attempt fetches fresh instead of retrying a dead
-                // one.
-                catalogue.invalidate_stream(&track.id);
-                record_playback_error(playback_error, &track, e).await;
+    let mut refresh_guard = RefreshGuard {
+        player: Arc::clone(player),
+        active: true,
+    };
+    let mut current_after_wake = after_wake;
+    loop {
+        if current_after_wake {
+            player.take_wake_refresh_pending();
+        }
+        let result = do_refresh_current_stream(
+            player,
+            queue,
+            catalogue,
+            playback_command_lock,
+            current_after_wake,
+        )
+        .await;
+        match &result {
+            // A successful refresh supersedes any error the user has seen.
+            Ok(RefreshOutcome::Loaded) => *playback_error.write().await = None,
+            // Superseded by the user or by a new sleep. That is not a failure, and
+            // the action that superseded it owns the state now.
+            Ok(RefreshOutcome::Cancelled) => {}
+            Err(e) => {
+                player.refresh_failed();
+                // Wake and automatic retries both end here. Report the failure to
+                // the UI instead of only logging it, or a dead audio server looks
+                // like a silent no-op.
+                if let Some(track) = queue.get_current_track().await {
+                    // The URL may have come from the recent-stream cache; drop it
+                    // so the next attempt fetches fresh instead of retrying a dead
+                    // one.
+                    catalogue.invalidate_stream(&track.id);
+                    record_playback_error(playback_error, &track, e).await;
+                }
             }
         }
+        if player.finish_or_reclaim_wake_refresh() {
+            if player.has_saved_sleep_position() {
+                current_after_wake = true;
+                continue;
+            }
+            // Nothing parked anymore; release the reclaimed slot and exit.
+            return result.map(|_| ());
+        }
+        refresh_guard.active = false;
+        return result.map(|_| ());
     }
-    result.map(|_| ())
 }
 
 async fn do_refresh_current_stream(
@@ -253,7 +286,13 @@ async fn do_refresh_current_stream(
         // A wake may span hours: no URL remembered from before the sleep may
         // be served after it, so the recent-stream cache is dropped wholesale.
         catalogue.invalidate_streams();
-        if !wait_for_audio_ready().await {
+        let audio_ready = tokio::select! {
+            ready = wait_for_audio_ready() => ready,
+            _ = player.wait_sleep_epoch_change(sleep_epoch) => {
+                return Ok(RefreshOutcome::Cancelled);
+            }
+        };
+        if !audio_ready {
             return Err(crate::AUDIO_SERVER_NOT_READY.to_string());
         }
     }
@@ -369,7 +408,11 @@ async fn fetch_stream_url(
 
     let last_error = loop {
         attempt += 1;
-        match catalogue.get_stream_url(&track.id).await {
+        let fetch = tokio::select! {
+            result = catalogue.get_stream_url(&track.id) => result,
+            _ = player.wait_sleep_epoch_change(sleep_epoch) => return Ok(None),
+        };
+        match fetch {
             Ok(stream) => return Ok(Some(stream)),
             Err(e) => {
                 // A logged-out session or a track TIDAL no longer serves cannot
@@ -389,14 +432,16 @@ async fn fetch_stream_url(
                     break e;
                 }
                 warn!("Stream refresh attempt {attempt} failed: {e}");
-                let still_wanted = wait_while_current(
-                    player.as_ref(),
-                    queue.as_ref(),
-                    track,
-                    pause_generation,
-                    delay,
-                )
-                .await;
+                let still_wanted = tokio::select! {
+                    wanted = wait_while_current(
+                        player.as_ref(),
+                        queue.as_ref(),
+                        track,
+                        pause_generation,
+                        delay,
+                    ) => wanted,
+                    _ = player.wait_sleep_epoch_change(sleep_epoch) => return Ok(None),
+                };
                 // A pre-sleep teardown means the machine is going back down;
                 // the next wake starts its own refresh.
                 if !still_wanted || player.sleep_epoch() != sleep_epoch {

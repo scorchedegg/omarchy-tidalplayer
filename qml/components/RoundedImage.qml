@@ -36,8 +36,17 @@ Item {
     retryTimer.stop()
   }
 
-  readonly property int maxRetries: 5
+  readonly property int maxRetries: 20
   property int retrySeq: 0
+
+  // Re-attempt a failed image load on demand (e.g. when the panel opens or
+  // connectivity returns after a long wake outage past `maxRetries`).
+  function retry() {
+    if (!root.alive || root.source === "") return
+    if (img.status !== Image.Error) return
+    retryTimer.stop()
+    root.retrySeq++
+  }
   // Keep the last decoded image visible while the next source loads. Without
   // this every track/artist change blanks the artwork for as long as the
   // network fetch takes.

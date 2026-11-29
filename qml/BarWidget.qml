@@ -6,7 +6,6 @@ import Quickshell.Io
 import qs.Ui
 import qs.Commons
 import "components"
-import "lib/Format.js" as Format
 import "lib/Wheel.js" as Wheel
 
 // BarWidget: Sleek TIDAL now-playing presence for the Omarchy bar.
@@ -30,10 +29,7 @@ BarWidget {
   readonly property string title: svc ? svc.title : ""
   readonly property string artist: svc ? svc.artist : ""
   readonly property string artUrl: svc ? svc.artUrl : ""
-  readonly property string qualityLabel: svc ? Format.formatBadge(svc.formatBadge) : ""
-  readonly property bool isHiRes: svc ? svc.isHiRes : false
 
-  readonly property bool showQuality: setting("showQualityBadge", false) && qualityLabel !== ""
   readonly property int minMaxLabelWidth: 60
   readonly property int maxMaxLabelWidth: 400
   readonly property int maxLabelWidthStep: 5
@@ -46,8 +42,6 @@ BarWidget {
     ? root.previewMaxLabelWidth
     : root.maxLabelWidth
   readonly property bool showLabel: setting("showLabel", true)
-  readonly property bool hideWhenPaused: setting("hideWhenPaused", false)
-  readonly property bool animatedArtwork: setting("animatedArtwork", true)
 
   function clampMaxLabelWidth(px) {
     var snapped = Math.round(Number(px) / root.maxLabelWidthStep) * root.maxLabelWidthStep
@@ -99,14 +93,13 @@ BarWidget {
   readonly property real titleFontPixel: Math.max(9, Math.min(14, Math.round(root.artSize * 0.45)))
   readonly property real artistFontPixel: Math.max(8, Math.min(12, Math.round(root.artSize * 0.38)))
 
-  // Hide where we're not wanted: `hideWhenPaused` while nothing plays, and
-  // the `monitors` filter against this instance's output. A slot whose widget
-  // is invisible collapses to zero width, so the filtered-out monitors' bars
-  // just show nothing here. Unknown output (no bar window, e.g. settings
-  // previews) keeps the widget visible.
+  // Hide where we're not wanted: the `monitors` filter against this instance's
+  // output. A slot whose widget is invisible collapses to zero width, so the
+  // filtered-out monitors' bars just show nothing here. Unknown output (no bar
+  // window, e.g. settings previews) keeps the widget visible.
   readonly property bool allowedOnMonitor: monitorFilter.length === 0 || screenName === ""
     || monitorFilter.indexOf(screenName) !== -1
-  visible: (!hideWhenPaused || playing) && allowedOnMonitor
+  visible: allowedOnMonitor
   implicitWidth: root.hasTrack
     ? Math.ceil(contentRow.implicitWidth + (typeof Style !== "undefined" && Style.space ? Style.space(14) : 14))
     : Math.ceil(Math.max(38, contentRow.implicitWidth + (typeof Style !== "undefined" && Style.space ? Style.space(12) : 12)))
@@ -208,6 +201,7 @@ BarWidget {
     root.frozenAnchorH = root.height
     root.popupOpen = true
     if (root.svc) root.svc.activeMiniPlayer = root
+    coverImg.retry()
   }
   function close() {
     root.popupOpen = false
@@ -450,6 +444,12 @@ BarWidget {
   }
 
   onSvcChanged: root.syncRegistration()
+  Connections {
+    target: root.svc
+    function onArtRetryGenerationChanged() {
+      if (root.alive) coverImg.retry()
+    }
+  }
   Component.onCompleted: root.syncRegistration()
   Component.onDestruction: {
     root.alive = false
@@ -512,6 +512,7 @@ BarWidget {
         }
 
         RoundedImage {
+          id: coverImg
           anchors.fill: parent
           radius: 2
           borderWidth: 1
@@ -720,29 +721,6 @@ BarWidget {
       }
     }
 
-    // Optional Audio Quality Badge
-    Rectangle {
-      Layout.preferredHeight: Math.ceil(qualityBadgeText.implicitHeight + Style.space(2))
-      Layout.preferredWidth: Math.ceil(qualityBadgeText.implicitWidth + Style.space(8))
-      radius: 0
-      color: Qt.rgba(root.bar ? root.bar.barForeground.r : Color.foreground.r,
-                     root.bar ? root.bar.barForeground.g : Color.foreground.g,
-                     root.bar ? root.bar.barForeground.b : Color.foreground.b, 0.12)
-      visible: root.showQuality && root.hasTrack && root.showLabel && !root.vertical && !root.daemonOffline
-
-      Text {
-        textFormat: Text.PlainText
-        id: qualityBadgeText
-        anchors.centerIn: parent
-        text: root.qualityLabel
-        font.family: root.bar ? root.bar.fontFamily : Style.font.family
-        font.pixelSize: Style.font.caption
-        font.weight: Font.Normal
-        color: root.bar ? root.bar.barForeground : (Color.bar ? Color.bar.text : Color.menu.text)
-        opacity: 0.85
-      }
-    }
-
   }
 
   MouseArea {
@@ -812,7 +790,7 @@ BarWidget {
       panelOpen: popup.open
       // popup.visible lasts through the close fade, unlike popupOpen, so the
       // loop keeps playing until the panel has actually faded out.
-      videoActive: popup.visible && root.animatedArtwork
+      videoActive: popup.visible
       onCloseRequested: root.close()
       onTabRequested: function(direction) {
         if (root.bar && typeof root.bar.switchPanelFrom === "function") {

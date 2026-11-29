@@ -52,6 +52,10 @@ Item {
     if (video.playbackState !== MediaPlayer.PlayingState) video.play()
   }
 
+  function retry() {
+    img.retry()
+  }
+
   property bool videoReady: false
   property bool videoFailed: false
 
