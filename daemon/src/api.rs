@@ -1,13 +1,343 @@
 use crate::auth::AuthManager;
 use crate::cast::CastManager;
-use crate::catalogue::{CatalogueManager, PlaylistItem, RecentItem, TrackPage};
+use crate::catalogue::{CatalogueManager, HomeRecentFeed, PlaylistItem, RecentItem, TrackPage};
 use crate::mpv::{run_pipeline_op, MpvPlayer, PlaybackState, TRANSPORT_OP_TIMEOUT};
 use crate::queue::{QueueManager, QueuedPlay, TrackItem};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
+
+/// How long a remote home feed fetch (`SHORTCUT_LIST` + `CONTINUE_LISTEN_TO`)
+/// is considered fresh before `library.recent` triggers another background
+/// refresh.
+const RECENT_SYNC_STALE: Duration = Duration::from_secs(60);
+/// Maximum time an unconfirmed local play stays overlaid above TIDAL's server
+/// list if TIDAL hasn't updated (e.g. a short skip under the 30 s threshold).
+const RECENT_OVERLAY_TTL_SECS: u64 = 10 * 60;
+const MAX_RECENT_ITEMS: usize = 10;
+const MAX_SHORTCUT_ITEMS: usize = 6;
+
+/// One locally recorded play in `recent_contexts.json`. Flattening `RecentItem`
+/// keeps backward compatibility with older state files (which deserialize with
+/// `played_at: 0`, `pending: false`, acting purely as an offline fallback).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalRecentEntry {
+    #[serde(flatten)]
+    pub item: RecentItem,
+    #[serde(default)]
+    pub played_at: u64,
+    #[serde(default)]
+    pub pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_head_at_play: Option<(String, String)>,
+}
+
+/// Holds both the local play overlay/fallback (`recent_contexts.json`) and the
+/// last synced TIDAL `SHORTCUT_LIST` + `CONTINUE_LISTEN_TO` lists
+/// (`recent_remote.json`).
+#[derive(Debug, Default)]
+pub struct RecentStore {
+    local: Vec<LocalRecentEntry>,
+    remote: Vec<RecentItem>,
+    shortcuts: Vec<RecentItem>,
+    remote_synced_at: Option<Instant>,
+    remote_user_id: u64,
+    sync_in_flight: bool,
+}
+
+impl RecentStore {
+    pub fn from_persisted(mut local: Vec<LocalRecentEntry>, mut feed: HomeRecentFeed) -> Self {
+        for entry in &mut local {
+            normalize_recent_item(&mut entry.item);
+        }
+        for item in &mut feed.recent {
+            normalize_recent_item(item);
+        }
+        for item in &mut feed.shortcuts {
+            normalize_recent_item(item);
+        }
+        local.truncate(MAX_RECENT_ITEMS);
+        feed.recent.truncate(MAX_RECENT_ITEMS);
+        feed.shortcuts.truncate(MAX_SHORTCUT_ITEMS);
+        Self {
+            local,
+            remote: feed.recent,
+            shortcuts: feed.shortcuts,
+            remote_synced_at: None,
+            remote_user_id: 0,
+            sync_in_flight: false,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.local.clear();
+        self.remote.clear();
+        self.shortcuts.clear();
+        self.remote_synced_at = None;
+        self.remote_user_id = 0;
+        self.sync_in_flight = false;
+    }
+
+    /// Records a context/track played in this plugin as a pending local
+    /// overlay so the UI updates immediately before the 30 s play report and
+    /// TIDAL's server-side feed catch up.
+    pub fn record_local(&mut self, mut item: RecentItem, now_secs: u64) -> bool {
+        normalize_recent_item(&mut item);
+        if item.id.is_empty() || item.title.is_empty() {
+            return false;
+        }
+        let remote_head = self
+            .remote
+            .first()
+            .map(|r| (r.item_type.clone(), r.id.clone()));
+        self.local
+            .retain(|old| !same_recent_identity(&old.item, &item));
+        self.local.insert(
+            0,
+            LocalRecentEntry {
+                item,
+                played_at: now_secs,
+                pending: true,
+                remote_head_at_play: remote_head,
+            },
+        );
+        self.local.truncate(MAX_RECENT_ITEMS);
+        true
+    }
+
+    /// Applies a fresh server-side `HomeRecentFeed` (`SHORTCUT_LIST` +
+    /// `CONTINUE_LISTEN_TO`) from TIDAL, reconciling any pending local overlays
+    /// and returning `(changed, local_dirty)`.
+    pub fn apply_remote(
+        &mut self,
+        mut feed: HomeRecentFeed,
+        user_id: u64,
+        now: Instant,
+        now_secs: u64,
+    ) -> (bool, bool) {
+        for item in &mut feed.recent {
+            normalize_recent_item(item);
+        }
+        for item in &mut feed.shortcuts {
+            normalize_recent_item(item);
+        }
+        feed.recent.truncate(MAX_RECENT_ITEMS);
+        feed.shortcuts.truncate(MAX_SHORTCUT_ITEMS);
+
+        let before_recent = recent_fingerprint(&self.merged_items(now_secs));
+        let before_shortcuts = recent_fingerprint(&self.shortcuts);
+        let mut local_dirty = false;
+
+        if !feed.recent.is_empty() {
+            let new_head = feed.recent.first();
+            for entry in &mut self.local {
+                if !entry.pending {
+                    continue;
+                }
+                let caught_up = new_head.is_some_and(|head| same_recent_identity(head, &entry.item));
+                let remote_moved = match (&entry.remote_head_at_play, new_head) {
+                    (Some((prev_type, prev_id)), Some(head)) => {
+                        !same_recent_key(prev_type, prev_id, &head.item_type, &head.id)
+                    }
+                    _ => false,
+                };
+                let expired = now_secs.saturating_sub(entry.played_at) > RECENT_OVERLAY_TTL_SECS;
+                if caught_up || remote_moved || expired {
+                    entry.pending = false;
+                    local_dirty = true;
+                }
+            }
+        }
+
+        self.remote = feed.recent;
+        if !feed.shortcuts.is_empty() || self.remote_user_id != user_id {
+            self.shortcuts = feed.shortcuts;
+        }
+        self.remote_synced_at = Some(now);
+        self.remote_user_id = user_id;
+
+        let after_recent = recent_fingerprint(&self.merged_items(now_secs));
+        let after_shortcuts = recent_fingerprint(&self.shortcuts);
+        (
+            before_recent != after_recent || before_shortcuts != after_shortcuts,
+            local_dirty,
+        )
+    }
+
+    /// Returns the merged Recently Played list (max 10): fresh pending local
+    /// plays overlaid on top of TIDAL's `CONTINUE_LISTEN_TO` list, falling
+    /// back to persisted local history when no remote list has been cached yet.
+    pub fn merged_items(&self, now_secs: u64) -> Vec<RecentItem> {
+        let mut out: Vec<RecentItem> = Vec::with_capacity(MAX_RECENT_ITEMS);
+
+        for entry in &self.local {
+            if entry.pending && now_secs.saturating_sub(entry.played_at) <= RECENT_OVERLAY_TTL_SECS {
+                if !out.iter().any(|existing| same_recent_identity(existing, &entry.item)) {
+                    out.push(entry.item.clone());
+                }
+            }
+        }
+
+        for item in &self.remote {
+            if !out.iter().any(|existing| same_recent_identity(existing, item)) {
+                out.push(item.clone());
+            }
+        }
+
+        if self.remote.is_empty() {
+            for entry in &self.local {
+                if !out.iter().any(|existing| same_recent_identity(existing, &entry.item)) {
+                    out.push(entry.item.clone());
+                }
+            }
+        }
+
+        out.truncate(MAX_RECENT_ITEMS);
+        out
+    }
+
+    /// Returns TIDAL's 6-card `SHORTCUT_LIST` ("Most played").
+    pub fn shortcut_items(&self) -> Vec<RecentItem> {
+        self.shortcuts.clone()
+    }
+
+    pub fn local_snapshot(&self) -> Vec<LocalRecentEntry> {
+        self.local.clone()
+    }
+
+    pub fn remote_snapshot(&self) -> HomeRecentFeed {
+        HomeRecentFeed {
+            shortcuts: self.shortcuts.clone(),
+            recent: self.remote.clone(),
+        }
+    }
+
+    fn needs_sync(&self, user_id: u64, force: bool, now: Instant) -> bool {
+        if self.sync_in_flight || user_id == 0 {
+            return false;
+        }
+        if force || self.remote_user_id != user_id {
+            return true;
+        }
+        match self.remote_synced_at {
+            Some(at) => now.saturating_duration_since(at) >= RECENT_SYNC_STALE,
+            None => true,
+        }
+    }
+}
+
+fn normalize_recent_item(item: &mut RecentItem) {
+    if item.title == "Favorite Tracks" {
+        item.title = "Tracks".to_string();
+    }
+    if item.id == "favorites" || item.item_type == "favorites" {
+        item.art_url = None;
+    }
+}
+
+fn is_artist_scoped(kind: &str) -> bool {
+    matches!(kind, "artist" | "artistTopTracks" | "artistRadio")
+}
+
+fn same_recent_key(a_type: &str, a_id: &str, b_type: &str, b_id: &str) -> bool {
+    if a_id != b_id {
+        return false;
+    }
+    a_type == b_type || (is_artist_scoped(a_type) && is_artist_scoped(b_type))
+}
+
+fn same_recent_identity(a: &RecentItem, b: &RecentItem) -> bool {
+    same_recent_key(&a.item_type, &a.id, &b.item_type, &b.id)
+}
+
+fn recent_fingerprint(items: &[RecentItem]) -> Vec<(String, String, String, Option<String>, Option<String>)> {
+    items
+        .iter()
+        .map(|i| {
+            (
+                i.item_type.clone(),
+                i.id.clone(),
+                i.title.clone(),
+                i.subtitle.clone(),
+                i.art_url.clone(),
+            )
+        })
+        .collect()
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+async fn persist_json_atomic<T: Serialize>(filename: &str, value: &T) {
+    if let Ok(data) = serde_json::to_vec(value) {
+        let path = AuthManager::state_dir().join(filename);
+        let tmp = path.with_extension("json.tmp");
+        if tokio::fs::write(&tmp, data).await.is_ok() {
+            let _ = tokio::fs::rename(&tmp, &path).await;
+        }
+    }
+}
+
+/// Triggers a non-blocking background refresh of TIDAL's `CONTINUE_LISTEN_TO`
+/// shelf. Deduplicated per daemon via `sync_in_flight`; broadcasts
+/// `Event::RecentChanged` if the merged list changed.
+pub fn spawn_recent_sync(state: AppState, force: bool) {
+    tokio::spawn(async move {
+        let uid = state.auth.tokens.read().await.user_id;
+        if uid == 0 {
+            return;
+        }
+        {
+            let mut store = state.recent.write().await;
+            if !store.needs_sync(uid, force, Instant::now()) {
+                return;
+            }
+            store.sync_in_flight = true;
+        }
+
+        let fetched = state.catalogue.get_recently_played().await;
+        let (changed, local_to_save, remote_to_save) = {
+            let mut store = state.recent.write().await;
+            store.sync_in_flight = false;
+            match fetched {
+                Ok(remote) => {
+                    // Discard if the user signed out or switched accounts while
+                    // the request was in flight.
+                    let current_uid = state.auth.tokens.read().await.user_id;
+                    if current_uid != uid {
+                        return;
+                    }
+                    let (changed, local_dirty) =
+                        store.apply_remote(remote, uid, Instant::now(), now_secs());
+                    let local_save = local_dirty.then(|| store.local_snapshot());
+                    let remote_save = Some(store.remote_snapshot());
+                    (changed, local_save, remote_save)
+                }
+                Err(e) => {
+                    debug!("Background TIDAL recently-played sync skipped: {e}");
+                    (false, None, None)
+                }
+            }
+        };
+
+        if let Some(remote) = remote_to_save {
+            persist_json_atomic("recent_remote.json", &remote).await;
+        }
+        if let Some(local) = local_to_save {
+            persist_json_atomic("recent_contexts.json", &local).await;
+        }
+        if changed {
+            let _ = state.events.send(crate::rpc::Event::RecentChanged);
+        }
+    });
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -17,7 +347,7 @@ pub struct AppState {
     pub auth: Arc<AuthManager>,
     pub cast: Arc<CastManager>,
     pub recent_searches: Arc<RwLock<Vec<String>>>,
-    pub recent_contexts: Arc<RwLock<Vec<RecentItem>>>,
+    pub recent: Arc<RwLock<RecentStore>>,
     pub playback_command_lock: Arc<Mutex<()>>,
     pub play_trigger_tx: tokio::sync::mpsc::UnboundedSender<QueuedPlay>,
     pub now_playing: Arc<RwLock<Option<TrackItem>>>,
@@ -554,7 +884,10 @@ async fn handle_play(state: &AppState, req: PlayRequest) -> Value {
             .set_queue(req.tracks, req.index, req.context)
             .await
         {
-            if let Some(context) = req.recent_context {
+            if let Some(mut context) = req.recent_context {
+                if context.item_type == "track" && context.track.is_none() {
+                    context.track = Some(track.clone());
+                }
                 let context_ref = json!({
                     "id": context.id,
                     "title": context.title,
@@ -651,7 +984,7 @@ async fn get_mixes(state: &AppState) -> Value {
 async fn get_playlists(state: &AppState) -> Value {
     match state.catalogue.get_playlists().await {
         Ok(mut playlists) => {
-            let recent = state.recent_contexts.read().await;
+            let recent = state.recent.read().await.merged_items(now_secs());
             sort_playlists_by_recent(&mut playlists, &recent);
             json!({ "playlists": playlists })
         }
@@ -860,43 +1193,24 @@ async fn toggle_favorite(state: &AppState, req: FavoriteRequest) -> Value {
 }
 
 async fn get_recent(state: &AppState) -> Value {
-    // TIDAL's currently available API client exposes activity summaries, not a
-    // listening-history feed. Keep a local history of contexts played here.
-    let items = state.recent_contexts.read().await.clone();
-    json!({ "items": items })
+    let (items, shortcuts) = {
+        let store = state.recent.read().await;
+        (store.merged_items(now_secs()), store.shortcut_items())
+    };
+    spawn_recent_sync(state.clone(), false);
+    json!({ "items": items, "shortcuts": shortcuts })
 }
 
-async fn record_recent_context(state: &AppState, mut item: RecentItem) {
-    if item.title == "Favorite Tracks" {
-        item.title = "Tracks".to_string();
-    }
-    if item.id == "favorites" || item.item_type == "favorites" {
-        item.art_url = None;
-    }
-    let data = {
-        let mut items = state.recent_contexts.write().await;
-        if !update_recent_contexts(&mut items, item) {
+async fn record_recent_context(state: &AppState, item: RecentItem) {
+    let local_to_save = {
+        let mut store = state.recent.write().await;
+        if !store.record_local(item, now_secs()) {
             return;
         }
-        serde_json::to_vec(&*items)
+        store.local_snapshot()
     };
-    if let Ok(data) = data {
-        let path = AuthManager::state_dir().join("recent_contexts.json");
-        let tmp = path.with_extension("json.tmp");
-        if tokio::fs::write(&tmp, data).await.is_ok() {
-            let _ = tokio::fs::rename(&tmp, &path).await;
-        }
-    }
-}
-
-fn update_recent_contexts(items: &mut Vec<RecentItem>, item: RecentItem) -> bool {
-    if item.id.is_empty() || item.title.is_empty() {
-        return false;
-    }
-    items.retain(|old| old.item_type != item.item_type || old.id != item.id);
-    items.insert(0, item);
-    items.truncate(20);
-    true
+    let _ = state.events.send(crate::rpc::Event::RecentChanged);
+    persist_json_atomic("recent_contexts.json", &local_to_save).await;
 }
 
 async fn get_artist(state: &AppState, params: IdParams) -> Value {
@@ -1069,15 +1383,17 @@ async fn auth_logout(state: &AppState) -> Value {
     state.catalogue.clear_cache();
     {
         state.recent_searches.write().await.clear();
-        state.recent_contexts.write().await.clear();
+        state.recent.write().await.clear();
         *state.playback_error.write().await = None;
     }
+    let _ = state.events.send(crate::rpc::Event::RecentChanged);
     let state_dir = AuthManager::state_dir();
     for name in [
         "queue.json",
         "playback.json",
         "recent_searches.json",
         "recent_contexts.json",
+        "recent_remote.json",
     ] {
         let _ = tokio::fs::remove_file(state_dir.join(name)).await;
     }
@@ -1178,8 +1494,16 @@ pub async fn dispatch(state: &AppState, method: &str, params: Value) -> Result<V
 
 #[cfg(test)]
 mod tests {
-    use super::{sort_playlists_by_recent, update_recent_contexts};
-    use crate::catalogue::{PlaylistItem, RecentItem};
+    use super::{sort_playlists_by_recent, LocalRecentEntry, RecentStore, RECENT_OVERLAY_TTL_SECS};
+    use crate::catalogue::{HomeRecentFeed, PlaylistItem, RecentItem};
+    use std::time::Instant;
+
+    fn feed(recent: Vec<RecentItem>) -> HomeRecentFeed {
+        HomeRecentFeed {
+            shortcuts: Vec::new(),
+            recent,
+        }
+    }
 
     fn playlist(id: &str) -> PlaylistItem {
         PlaylistItem {
@@ -1199,6 +1523,7 @@ mod tests {
             item_type: item_type.into(),
             art_url: None,
             own: None,
+            track: None,
         }
     }
 
@@ -1221,25 +1546,125 @@ mod tests {
     }
 
     #[test]
-    fn recent_contexts_move_duplicates_to_the_front_and_keep_types_distinct() {
-        let mut items = vec![recent("playlist", "1"), recent("album", "1")];
-        assert!(update_recent_contexts(&mut items, recent("playlist", "1")));
-        assert_eq!(items[0].item_type, "playlist");
-        assert_eq!(items[1].item_type, "album");
+    fn recent_store_moves_duplicates_to_front_and_keeps_types_distinct() {
+        let mut store = RecentStore::default();
+        assert!(store.record_local(recent("album", "1"), 100));
+        assert!(store.record_local(recent("playlist", "1"), 101));
+        let merged = store.merged_items(101);
+        assert_eq!(merged[0].item_type, "playlist");
+        assert_eq!(merged[1].item_type, "album");
     }
 
     #[test]
-    fn recent_contexts_reject_invalid_items_and_keep_twenty() {
-        let mut items = Vec::new();
-        assert!(!update_recent_contexts(&mut items, recent("playlist", "")));
-        for index in 0..25 {
-            assert!(update_recent_contexts(
-                &mut items,
-                recent("playlist", &index.to_string())
-            ));
+    fn recent_store_rejects_invalid_items_and_caps_at_ten() {
+        let mut store = RecentStore::default();
+        assert!(!store.record_local(recent("playlist", ""), 100));
+        for index in 0..15 {
+            assert!(store.record_local(recent("playlist", &index.to_string()), 100 + index));
         }
-        assert_eq!(items.len(), 20);
-        assert_eq!(items[0].id, "24");
-        assert_eq!(items[19].id, "5");
+        let merged = store.merged_items(115);
+        assert_eq!(merged.len(), 10);
+        assert_eq!(merged[0].id, "14");
+        assert_eq!(merged[9].id, "5");
+    }
+
+    #[test]
+    fn recent_store_overlays_local_play_until_remote_catches_up_or_moves() {
+        let mut store = RecentStore::from_persisted(
+            Vec::new(),
+            feed(vec![recent("album", "remote-1"), recent("playlist", "remote-2")]),
+        );
+        // Play album-local here: immediately shows at slot 0 ahead of remote.
+        assert!(store.record_local(recent("album", "local-1"), 1_000));
+        let merged = store.merged_items(1_005);
+        assert_eq!(
+            merged.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["local-1", "remote-1", "remote-2"]
+        );
+
+        // Remote sync returns unchanged list before TIDAL indexes the play:
+        // local overlay stays on top.
+        let (changed, _) = store.apply_remote(
+            feed(vec![recent("album", "remote-1"), recent("playlist", "remote-2")]),
+            42,
+            Instant::now(),
+            1_010,
+        );
+        assert!(!changed);
+        assert_eq!(store.merged_items(1_010)[0].id, "local-1");
+
+        // Remote sync shows another device played `phone-1`: clears stale local
+        // overlay so the newer cross-device play sits at slot 0.
+        let (changed, local_dirty) = store.apply_remote(
+            feed(vec![
+                recent("album", "phone-1"),
+                recent("album", "remote-1"),
+                recent("playlist", "remote-2"),
+            ]),
+            42,
+            Instant::now(),
+            1_020,
+        );
+        assert!(changed);
+        assert!(local_dirty);
+        assert_eq!(
+            store
+                .merged_items(1_020)
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["phone-1", "remote-1", "remote-2"]
+        );
+    }
+
+    #[test]
+    fn recent_store_deduplicates_artist_top_tracks_against_remote_artist() {
+        let mut store = RecentStore::from_persisted(Vec::new(), feed(vec![recent("album", "1")]));
+        store.record_local(recent("artistTopTracks", "77"), 1_000);
+        // TIDAL reports the same artist as type "artist" at head.
+        let (_, local_dirty) = store.apply_remote(
+            feed(vec![recent("artist", "77"), recent("album", "1")]),
+            42,
+            Instant::now(),
+            1_060,
+        );
+        assert!(local_dirty);
+        let merged = store.merged_items(1_060);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].item_type, "artist");
+        assert_eq!(merged[0].id, "77");
+    }
+
+    #[test]
+    fn recent_store_falls_back_to_legacy_local_entries_when_remote_empty_and_expires_overlay() {
+        let legacy = LocalRecentEntry {
+            item: recent("playlist", "old"),
+            played_at: 0,
+            pending: false,
+            remote_head_at_play: None,
+        };
+        let mut store = RecentStore::from_persisted(vec![legacy], HomeRecentFeed::default());
+        // Offline / pre-first-sync fallback uses legacy local entries.
+        assert_eq!(store.merged_items(1_000)[0].id, "old");
+
+        // Once remote arrives, legacy entries stay out of the overlay, and
+        // unconfirmed local plays expire after RECENT_OVERLAY_TTL_SECS.
+        store.apply_remote(
+            HomeRecentFeed {
+                shortcuts: vec![recent("playlist", "short-1")],
+                recent: vec![recent("album", "remote")],
+            },
+            42,
+            Instant::now(),
+            1_000,
+        );
+        assert_eq!(store.shortcut_items().len(), 1);
+        assert_eq!(store.shortcut_items()[0].id, "short-1");
+        store.record_local(recent("track", "skipped"), 1_000);
+        assert_eq!(store.merged_items(1_005)[0].id, "skipped");
+        assert_eq!(
+            store.merged_items(1_000 + RECENT_OVERLAY_TTL_SECS + 1)[0].id,
+            "remote"
+        );
     }
 }

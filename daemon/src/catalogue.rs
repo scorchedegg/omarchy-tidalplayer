@@ -361,12 +361,28 @@ pub struct RecentItem {
     pub title: String,
     pub subtitle: Option<String>,
     #[serde(rename = "type")]
-    pub item_type: String, // "playlist", "mix", "album"
+    pub item_type: String, // "playlist", "mix", "album", "artist", "artistTopTracks", "artistRadio", "favorites", "track"
     pub art_url: Option<String>,
     /// Whether the playlist was created by the signed-in user. Only playlist
     /// contexts carry it; the UI gates edit/remove actions on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own: Option<bool>,
+    /// Full track payload when `item_type == "track"`, so clicking a standalone
+    /// track card in Recently Played starts playback with complete artist,
+    /// album and duration metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<TrackItem>,
+}
+
+/// The two personal recency shelves on page 1 of TIDAL's `v2/home/feed/static`:
+/// `SHORTCUT_LIST` ("Shortcuts" → 6-card "Most played" grid) and
+/// `CONTINUE_LISTEN_TO` ("Recently played" → chronological list, capped at 10).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HomeRecentFeed {
+    #[serde(default)]
+    pub shortcuts: Vec<RecentItem>,
+    #[serde(default)]
+    pub recent: Vec<RecentItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1024,6 +1040,7 @@ impl CatalogueManager {
                                         item_type: "mix".to_string(),
                                         art_url: Self::format_art_url(art_hash, 320),
                                         own: None,
+                                        track: None,
                                     };
                                     // New Arrivals reads as the second mix on
                                     // both the Music page and the Mixes
@@ -2969,6 +2986,51 @@ impl CatalogueManager {
         Ok(section)
     }
 
+    pub(crate) fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// Fetches the signed-in user's server-side `SHORTCUT_LIST` (up to 6) and
+    /// `CONTINUE_LISTEN_TO` (up to 10) in one `v2/home/feed/static` request,
+    /// falling back to `home/pages/CONTINUE_LISTEN_TO/view-all` if page 1 omits
+    /// `CONTINUE_LISTEN_TO`.
+    pub async fn get_recently_played(&self) -> Result<HomeRecentFeed, String> {
+        let uid = {
+            let tokens = self.auth.tokens.read().await;
+            tokens.user_id
+        };
+        if uid == 0 {
+            return Ok(HomeRecentFeed::default());
+        }
+        let feed_url = self.v2_discover_url("home/feed/static").await;
+        match self.authed_get(&feed_url).await {
+            Ok(page1) => {
+                let mut feed = parse_home_recent_feed(&page1, uid);
+                if feed.recent.is_empty() {
+                    let fallback_url = self
+                        .v2_discover_url("home/pages/CONTINUE_LISTEN_TO/view-all")
+                        .await;
+                    if let Ok(val) = self.authed_get(&fallback_url).await {
+                        feed.recent = parse_recently_played_items(&val, uid, 10);
+                    }
+                }
+                Ok(feed)
+            }
+            Err(e) => {
+                let fallback_url = self
+                    .v2_discover_url("home/pages/CONTINUE_LISTEN_TO/view-all")
+                    .await;
+                match self.authed_get(&fallback_url).await {
+                    Ok(val) => Ok(HomeRecentFeed {
+                        shortcuts: Vec::new(),
+                        recent: parse_recently_played_items(&val, uid, 10),
+                    }),
+                    Err(_) => Err(e),
+                }
+            }
+        }
+    }
+
     pub async fn get_lyrics(
         &self,
         track_id: &str,
@@ -3464,6 +3526,230 @@ fn parse_discover_artist(entry: &serde_json::Value) -> Option<ArtistItem> {
 fn parse_discover_track(entry: &serde_json::Value) -> Option<TrackItem> {
     let item = entry.get("data").or_else(|| entry.get("item")).unwrap_or(entry);
     CatalogueManager::parse_single_track(item)
+}
+
+/// Parses a v2 `MIX` card (used by `CONTINUE_LISTEN_TO` and v2 home feed
+/// shelves) into a [`RecentItem`].
+fn parse_v2_mix_recent(entry: &serde_json::Value) -> Option<RecentItem> {
+    let item = entry.get("data").or_else(|| entry.get("item")).unwrap_or(entry);
+    let id = item
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let title = item
+        .get("titleTextInfo")
+        .and_then(|t| t.get("text"))
+        .and_then(|v| v.as_str())
+        .or_else(|| item.get("title").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let mix_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let raw_sub = item
+        .get("shortSubtitleTextInfo")
+        .and_then(|t| t.get("text"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            item.get("subtitleTextInfo")
+                .and_then(|t| t.get("text"))
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| item.get("subTitle").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    // Keep meaningful seed subtitles (e.g. Track/Artist Radio) while letting
+    // standard mixes fall back to the clean "Mix" type label in the grid.
+    let subtitle = match mix_type {
+        "TRACK_MIX" | "ARTIST_MIX" => raw_sub
+            .filter(|s| !s.eq_ignore_ascii_case("Created by TIDAL"))
+            .map(str::to_string),
+        _ => None,
+    };
+
+    let pick_mix_image = |arr: Option<&serde_json::Value>| -> Option<String> {
+        let list = arr.and_then(|v| v.as_array())?;
+        for preferred in ["SMALL", "MEDIUM", "LARGE"] {
+            if let Some(url) = list.iter().find_map(|img| {
+                (img.get("size").and_then(|v| v.as_str()) == Some(preferred))
+                    .then(|| img.get("url").and_then(|v| v.as_str()))
+                    .flatten()
+            }) {
+                return CatalogueManager::format_art_url(Some(url), 320);
+            }
+        }
+        list.first()
+            .and_then(|img| img.get("url"))
+            .and_then(|v| v.as_str())
+            .and_then(|url| CatalogueManager::format_art_url(Some(url), 320))
+    };
+
+    let art_url = pick_mix_image(item.get("mixImages"))
+        .or_else(|| pick_mix_image(item.get("detailMixImages")))
+        .or_else(|| {
+            let imgs = item.get("images")?;
+            let url = imgs
+                .get("MEDIUM")
+                .or_else(|| imgs.get("SMALL"))
+                .or_else(|| imgs.get("LARGE"))
+                .and_then(|v| v.get("url"))
+                .and_then(|v| v.as_str());
+            CatalogueManager::format_art_url(url, 320)
+        });
+
+    Some(RecentItem {
+        id,
+        title,
+        subtitle,
+        item_type: "mix".to_string(),
+        art_url,
+        own: None,
+        track: None,
+    })
+}
+
+/// Extracts `SHORTCUT_LIST` (max 6) and `CONTINUE_LISTEN_TO` (max 10) from
+/// page 1 of TIDAL's `v2/home/feed/static` response.
+fn parse_home_recent_feed(page: &serde_json::Value, user_id: u64) -> HomeRecentFeed {
+    let Some(modules) = page.get("items").and_then(|v| v.as_array()) else {
+        return HomeRecentFeed::default();
+    };
+    let mut feed = HomeRecentFeed::default();
+    for module in modules {
+        match module.get("moduleId").and_then(|v| v.as_str()) {
+            Some("SHORTCUT_LIST") if feed.shortcuts.is_empty() => {
+                feed.shortcuts = parse_recently_played_items(module, user_id, 6);
+            }
+            Some("CONTINUE_LISTEN_TO") if feed.recent.is_empty() => {
+                feed.recent = parse_recently_played_items(module, user_id, 10);
+            }
+            _ => {}
+        }
+    }
+    feed
+}
+
+/// Parses items from a TIDAL v2 `SHORTCUT_LIST` or `CONTINUE_LISTEN_TO` module
+/// (or its `view-all` page) into deduplicated [`RecentItem`]s capped at `limit`.
+fn parse_recently_played_items(
+    val: &serde_json::Value,
+    user_id: u64,
+    limit: usize,
+) -> Vec<RecentItem> {
+    let Some(entries) = val.get("items").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+
+    for entry in entries {
+        let kind = entry.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let data = entry.get("data").unwrap_or(entry);
+        let parsed = match kind {
+            "ALBUM" => parse_discover_album(entry).map(|album| RecentItem {
+                id: album.id,
+                title: album.title,
+                subtitle: if album.artist.is_empty() {
+                    None
+                } else {
+                    Some(album.artist)
+                },
+                item_type: "album".to_string(),
+                art_url: album.art_url,
+                own: None,
+                track: None,
+            }),
+            "PLAYLIST" => parse_discover_playlist(entry).map(|playlist| {
+                let creator_id = data
+                    .get("creator")
+                    .and_then(|c| c.get("id"))
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| data.get("userId").and_then(|v| v.as_u64()))
+                    .unwrap_or(0);
+                let own = if user_id != 0 && creator_id != 0 {
+                    Some(creator_id == user_id)
+                } else {
+                    None
+                };
+                RecentItem {
+                    id: playlist.id,
+                    title: playlist.title,
+                    subtitle: None,
+                    item_type: "playlist".to_string(),
+                    art_url: playlist.art_url,
+                    own,
+                    track: None,
+                }
+            }),
+            "MIX" => parse_v2_mix_recent(entry),
+            "ARTIST" => parse_discover_artist(entry).map(|artist| RecentItem {
+                id: artist.id,
+                title: artist.name,
+                subtitle: None,
+                item_type: "artist".to_string(),
+                art_url: artist.art_url,
+                own: None,
+                track: None,
+            }),
+            "TRACK" => parse_discover_track(entry).map(|track| {
+                let subtitle = if track.artist.is_empty() {
+                    None
+                } else {
+                    Some(track.artist.clone())
+                };
+                RecentItem {
+                    id: track.id.clone(),
+                    title: track.title.clone(),
+                    subtitle,
+                    item_type: "track".to_string(),
+                    art_url: track.art_url.clone(),
+                    own: None,
+                    track: Some(track),
+                }
+            }),
+            "DEEP_LINK" => {
+                let url = data
+                    .get("url")
+                    .or_else(|| data.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if url == "tidal://my-collection/tracks" {
+                    Some(RecentItem {
+                        id: "favorites".to_string(),
+                        title: "Tracks".to_string(),
+                        subtitle: None,
+                        item_type: "favorites".to_string(),
+                        art_url: None,
+                        own: None,
+                        track: None,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        if let Some(item) = parsed {
+            if item.id.is_empty() || item.title.is_empty() {
+                continue;
+            }
+            if seen.insert((item.item_type.clone(), item.id.clone())) {
+                out.push(item);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
+    out
 }
 
 /// Extracts discovery sections from TIDAL's `v2/home/feed/static` pages.
@@ -4617,5 +4903,152 @@ mod tests {
         ));
         catalogue.clear_cache();
         assert!(!catalogue.video_cover_in_cooldown("382846487", now));
+    }
+
+    #[test]
+    fn parse_recently_played_items_handles_all_v2_types_and_deduplicates() {
+        let payload = serde_json::json!({
+            "items": [
+                {
+                    "type": "ALBUM",
+                    "data": {
+                        "id": 100,
+                        "title": "Midnight Sun",
+                        "cover": "aaaa-bbbb-cccc",
+                        "artists": [{ "id": 1, "name": "Solstice" }]
+                    }
+                },
+                {
+                    "type": "PLAYLIST",
+                    "data": {
+                        "uuid": "pl-1",
+                        "title": "Late Night",
+                        "squareImage": "dddd-eeee",
+                        "userId": 42
+                    }
+                },
+                {
+                    "type": "DEEP_LINK",
+                    "data": {
+                        "id": "tidal://my-collection/tracks",
+                        "url": "tidal://my-collection/tracks",
+                        "title": "My Tracks"
+                    }
+                },
+                {
+                    "type": "DEEP_LINK",
+                    "data": {
+                        "id": "tidal://something-unsupported",
+                        "url": "tidal://something-unsupported",
+                        "title": "Ignored"
+                    }
+                },
+                {
+                    "type": "TRACK",
+                    "data": {
+                        "id": 555,
+                        "title": "Echoes",
+                        "duration": 212,
+                        "artists": [{ "id": 7, "name": "Aurora" }],
+                        "album": { "id": 100, "title": "Midnight Sun", "cover": "aaaa-bbbb-cccc" }
+                    }
+                },
+                {
+                    "type": "MIX",
+                    "data": {
+                        "id": "mix-9",
+                        "type": "DISCOVERY_MIX",
+                        "titleTextInfo": { "text": "My Daily Discovery" },
+                        "shortSubtitleTextInfo": { "text": "Created by TIDAL" },
+                        "mixImages": [
+                            { "size": "SMALL", "url": "https://images.tidal.com/mix-small.jpg" }
+                        ]
+                    }
+                },
+                {
+                    "type": "ARTIST",
+                    "data": {
+                        "id": 77,
+                        "name": "Orbital",
+                        "picture": "1111-2222"
+                    }
+                },
+                {
+                    "type": "ALBUM",
+                    "data": {
+                        "id": 100,
+                        "title": "Midnight Sun Duplicate",
+                        "artists": [{ "id": 1, "name": "Solstice" }]
+                    }
+                }
+            ]
+        });
+
+        let items = super::parse_recently_played_items(&payload, 42, 10);
+        assert_eq!(items.len(), 6);
+
+        assert_eq!(items[0].item_type, "album");
+        assert_eq!(items[0].id, "100");
+        assert_eq!(items[0].subtitle.as_deref(), Some("Solstice"));
+
+        assert_eq!(items[1].item_type, "playlist");
+        assert_eq!(items[1].id, "pl-1");
+        assert_eq!(items[1].own, Some(true));
+        assert_eq!(items[1].subtitle, None);
+
+        assert_eq!(items[2].item_type, "favorites");
+        assert_eq!(items[2].id, "favorites");
+        assert_eq!(items[2].title, "Tracks");
+        assert_eq!(items[2].art_url, None);
+
+        assert_eq!(items[3].item_type, "track");
+        assert_eq!(items[3].id, "555");
+        assert_eq!(items[3].subtitle.as_deref(), Some("Aurora"));
+        let track = items[3].track.as_ref().expect("track payload kept");
+        assert_eq!(track.album_id.as_deref(), Some("100"));
+        assert_eq!(track.duration, 212.0);
+
+        assert_eq!(items[4].item_type, "mix");
+        assert_eq!(items[4].id, "mix-9");
+        assert_eq!(items[4].title, "My Daily Discovery");
+        assert_eq!(items[4].subtitle, None);
+        assert_eq!(
+            items[4].art_url.as_deref(),
+            Some("https://images.tidal.com/mix-small.jpg")
+        );
+
+        assert_eq!(items[5].item_type, "artist");
+        assert_eq!(items[5].id, "77");
+        assert_eq!(items[5].title, "Orbital");
+    }
+
+    #[test]
+    fn parse_home_recent_feed_extracts_shortcuts_and_recent_with_caps() {
+        let page = serde_json::json!({
+            "items": [
+                {
+                    "moduleId": "SHORTCUT_LIST",
+                    "items": [
+                        {"type": "PLAYLIST", "data": {"uuid": "p1", "title": "One", "userId": 42}},
+                        {"type": "DEEP_LINK", "data": {"id": "tidal://my-collection/tracks", "url": "tidal://my-collection/tracks", "title": "My Tracks"}},
+                        {"type": "ALBUM", "data": {"id": 1, "title": "A1", "artists": [{"name": "Art"}]}}
+                    ]
+                },
+                {
+                    "moduleId": "CONTINUE_LISTEN_TO",
+                    "items": [
+                        {"type": "TRACK", "data": {"id": 9, "title": "Song", "duration": 180, "artists": [{"name": "Band"}], "album": {"id": 2, "title": "Alb"}}},
+                        {"type": "ALBUM", "data": {"id": 2, "title": "Alb", "artists": [{"name": "Band"}]}}
+                    ]
+                }
+            ]
+        });
+        let feed = super::parse_home_recent_feed(&page, 42);
+        assert_eq!(feed.shortcuts.len(), 3);
+        assert_eq!(feed.shortcuts[0].id, "p1");
+        assert_eq!(feed.shortcuts[1].item_type, "favorites");
+        assert_eq!(feed.recent.len(), 2);
+        assert_eq!(feed.recent[0].item_type, "track");
+        assert_eq!(feed.recent[1].item_type, "album");
     }
 }

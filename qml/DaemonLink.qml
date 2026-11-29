@@ -44,6 +44,7 @@ Item {
 
   signal statusEvent(var data)
   signal queueChanged()
+  signal recentChanged()
   signal resync()
 
   Component.onDestruction: {
@@ -169,6 +170,10 @@ Item {
     }
     if (msg.event === "queue_changed") {
       root.queueChanged()
+      return
+    }
+    if (msg.event === "recent_changed") {
+      root.recentChanged()
       return
     }
     if (msg.event === "resync") {

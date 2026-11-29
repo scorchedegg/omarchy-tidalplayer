@@ -49,10 +49,14 @@ Item {
     onQueueChanged: {
       if (root.alive) root.refreshQueue()
     }
+    onRecentChanged: {
+      if (root.alive) root.refreshRecent()
+    }
     onResync: {
       if (!root.alive) return
       root.refreshStatus()
       root.refreshQueue()
+      root.refreshRecent()
     }
     onConnectedChanged: {
       if (!root.alive) return
@@ -536,6 +540,7 @@ Item {
   property bool queueLoaded: false
   property int queueRequestGeneration: 0
   property var recentItems: []
+  property var shortcutItems: []
   property int recentRequestGeneration: 0
   property int statusRequestGeneration: 0
 
@@ -1559,7 +1564,7 @@ Item {
   // helper short-circuits when its 20-minute cache is fresh or in flight.
   function preloadPanelData() {
     if (!root.alive || !root.loggedIn || !daemon.connected) return
-    if (!root.recentItems || root.recentItems.length === 0) root.refreshRecent()
+    root.refreshRecent()
     root.fetchMixes()
     root.fetchDiscover()
   }
@@ -2194,37 +2199,44 @@ Item {
     })
   }
 
+  function recentListsDiffer(nextList, prevList) {
+    if (nextList.length !== prevList.length) return true
+    for (var i = 0; i < nextList.length; i++) {
+      if (nextList[i].id !== prevList[i].id
+          || nextList[i].type !== prevList[i].type
+          || String(nextList[i].title || "") !== String(prevList[i].title || "")
+          // A context can be replayed with artwork or a label it did not
+          // carry the first time (older entries were stored without them).
+          || String(nextList[i].art_url || "") !== String(prevList[i].art_url || "")
+          || String(nextList[i].subtitle || "") !== String(prevList[i].subtitle || "")
+          || Boolean(nextList[i].track) !== Boolean(prevList[i].track)) {
+        return true
+      }
+    }
+    return false
+  }
+
   function refreshRecent(cb) {
     if (!root.alive) return
     var generation = ++root.recentRequestGeneration
     rpc("library.recent", {}, function(err, data) {
+      if (!root || !root.alive) return
       if (generation !== root.recentRequestGeneration) {
         if (cb) cb(new Error("Stale recent response"), null)
         return
       }
-      if (!err && data && Array.isArray(data.items)) {
-        // Plain artist contexts are legacy (artist playback now records
-        // `artistTopTracks`); never show them in Recently Played.
-        var newItems = data.items.filter(function(item) {
-          return item && item.type !== "artist"
-        })
-        var changed = (newItems.length !== root.recentItems.length)
-        if (!changed) {
-          for (var i = 0; i < newItems.length; i++) {
-            if (newItems[i].id !== root.recentItems[i].id
-                || newItems[i].type !== root.recentItems[i].type
-                || String(newItems[i].title || "") !== String(root.recentItems[i].title || "")
-                // A context can be replayed with artwork or a label it did not
-                // carry the first time (older entries were stored without them).
-                || String(newItems[i].art_url || "") !== String(root.recentItems[i].art_url || "")
-                || String(newItems[i].subtitle || "") !== String(root.recentItems[i].subtitle || "")) {
-              changed = true
-              break
-            }
+      if (!err && data) {
+        if (Array.isArray(data.items)) {
+          var newItems = data.items.filter(function(item) { return !!item })
+          if (root.recentListsDiffer(newItems, root.recentItems)) {
+            root.recentItems = newItems
           }
         }
-        if (changed) {
-          root.recentItems = newItems
+        if (Array.isArray(data.shortcuts)) {
+          var newShortcuts = data.shortcuts.filter(function(item) { return !!item })
+          if (root.recentListsDiffer(newShortcuts, root.shortcutItems)) {
+            root.shortcutItems = newShortcuts
+          }
         }
       }
       if (cb) cb(err, root.recentItems)
@@ -2610,6 +2622,7 @@ Item {
     root.castTrackPending = false
     root.recentSearches = []
     root.recentItems = []
+    root.shortcutItems = []
     root.mixes = []
     root.mixesFetchedAt = 0
     root.mixesPending = []

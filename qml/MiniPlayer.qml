@@ -916,7 +916,7 @@ Item {
             root.setFace("nowPlaying", {})
             return
           }
-          var track = {
+          var track = item.track ? root.svc.plainTrack(item.track) : {
             id: id,
             title: item.title || "Track",
             artist: item.subtitle || "",

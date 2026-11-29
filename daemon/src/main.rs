@@ -3,15 +3,17 @@ mod auth;
 mod cast;
 mod catalogue;
 mod cli;
+mod events;
 mod mpris;
 mod mpv;
 mod queue;
 mod rpc;
 mod sleep;
 
-use api::{AppState, PlaybackError};
+use api::{AppState, LocalRecentEntry, PlaybackError, RecentStore};
 use auth::AuthManager;
-use catalogue::{CatalogueManager, RecentItem};
+use catalogue::{CatalogueManager, HomeRecentFeed, RecentItem};
+use events::{source_from_context_ref, InProgressPlay, PlaybackReporter};
 use mpv::{
     pipeline_operation_wedged, run_pipeline_op, run_stream_op, same_queue_entry, MpvPlayer,
     PersistedPlayerState, PlaybackState, STREAM_LOAD_TIMEOUT, TRANSPORT_OP_TIMEOUT,
@@ -637,18 +639,150 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let recent_contexts_path = AuthManager::state_dir().join("recent_contexts.json");
-    let mut recent_contexts = std::fs::read_to_string(&recent_contexts_path)
+    let local_recent = std::fs::read_to_string(&recent_contexts_path)
         .ok()
-        .and_then(|content| serde_json::from_str::<Vec<RecentItem>>(&content).ok())
+        .and_then(|content| serde_json::from_str::<Vec<LocalRecentEntry>>(&content).ok())
         .unwrap_or_default();
-    for item in &mut recent_contexts {
-        if item.title == "Favorite Tracks" {
-            item.title = "Tracks".to_string();
-        }
-        if item.id == "favorites" || item.item_type == "favorites" {
-            item.art_url = None;
-        }
-    }
+    let recent_remote_path = AuthManager::state_dir().join("recent_remote.json");
+    let remote_recent = std::fs::read_to_string(&recent_remote_path)
+        .ok()
+        .and_then(|content| {
+            serde_json::from_str::<HomeRecentFeed>(&content).ok().or_else(|| {
+                serde_json::from_str::<Vec<RecentItem>>(&content)
+                    .ok()
+                    .map(|recent| HomeRecentFeed {
+                        shortcuts: Vec::new(),
+                        recent,
+                    })
+            })
+        })
+        .unwrap_or_default();
+    let recent_store = Arc::new(RwLock::new(RecentStore::from_persisted(
+        local_recent,
+        remote_recent,
+    )));
+
+    let recent_sync_notify = Arc::new(tokio::sync::Notify::new());
+    let playback_reporter = PlaybackReporter::spawn(
+        auth.clone(),
+        catalogue.clone(),
+        recent_sync_notify.clone(),
+    );
+    let active_play: Arc<tokio::sync::Mutex<Option<InProgressPlay>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
+
+    // Track real playback across both local mpv and Chromecast casting,
+    // reporting listens once they meet the 30s / 50% threshold and finish.
+    let play_tracker_task = {
+        let auth = auth.clone();
+        let player = player.clone();
+        let cast = cast.clone();
+        let queue = queue.clone();
+        let active_play = active_play.clone();
+        let reporter = playback_reporter.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(500));
+            let mut paused_since: Option<std::time::Instant> = None;
+            loop {
+                interval.tick().await;
+                if !auth.is_logged_in().await {
+                    paused_since = None;
+                    *active_play.lock().await = None;
+                    continue;
+                }
+
+                let q = queue.get_state().await;
+                let current_track = q.tracks.get(q.current_index).cloned();
+                let context_ref = q.context_ref;
+
+                let cast_snap = cast.snapshot();
+                let (state, pos, dur, resolved_quality) = match cast_snap {
+                    Some(snap) => {
+                        let q_str = current_track
+                            .as_ref()
+                            .filter(|t| snap.track_id == t.id)
+                            .map(|_| snap.format.quality.clone());
+                        (snap.state, snap.position, snap.duration, q_str)
+                    }
+                    None => {
+                        let q_str = current_track
+                            .as_ref()
+                            .and_then(|t| player.format_for(&t.id))
+                            .map(|f| f.quality);
+                        (
+                            player.get_state(),
+                            player.get_position(),
+                            player.get_duration(),
+                            q_str,
+                        )
+                    }
+                };
+
+                let mut guard = active_play.lock().await;
+                match (state, current_track) {
+                    (PlaybackState::Playing, Some(track)) => {
+                        paused_since = None;
+                        let track_dur = if track.duration > 0.0 {
+                            track.duration
+                        } else {
+                            dur
+                        };
+                        let quality = resolved_quality
+                            .as_deref()
+                            .or(track.audio_quality.as_deref())
+                            .unwrap_or("LOSSLESS");
+                        let same = guard
+                            .as_ref()
+                            .is_some_and(|p| p.matches(&track.id, track.tlid));
+                        if same {
+                            if let Some(play) = guard.as_mut() {
+                                play.observe_playing(pos, resolved_quality.as_deref(), track_dur);
+                            }
+                        } else {
+                            if let Some(mut prev) = guard.take() {
+                                if let Some(session) = prev.finalize() {
+                                    reporter.report(session);
+                                }
+                            }
+                            let (source_type, source_id) =
+                                source_from_context_ref(context_ref.as_ref(), &track.id);
+                            *guard = Some(InProgressPlay::open(
+                                track.id,
+                                track.tlid,
+                                quality.to_string(),
+                                source_type,
+                                source_id,
+                                pos,
+                                track_dur,
+                            ));
+                        }
+                    }
+                    (PlaybackState::Paused, Some(_)) => {
+                        if let Some(play) = guard.as_mut() {
+                            play.observe_paused();
+                            let since = *paused_since.get_or_insert_with(std::time::Instant::now);
+                            // If paused for 15 s after reaching the listen
+                            // threshold, flush now so switching to another
+                            // device sees the play without waiting for a skip.
+                            if since.elapsed() >= Duration::from_secs(15) {
+                                if let Some(session) = play.finalize() {
+                                    reporter.report(session);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        paused_since = None;
+                        if let Some(mut prev) = guard.take() {
+                            if let Some(session) = prev.finalize() {
+                                reporter.report(session);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    };
 
     // Load recent searches
     let searches_path = AuthManager::state_dir().join("recent_searches.json");
@@ -688,6 +822,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let now_playing_loop = now_playing.clone();
     let playback_error_loop = playback_error.clone();
     let playback_command_lock_loop = playback_command_lock.clone();
+    let active_play_loop = active_play.clone();
+    let reporter_loop = playback_reporter.clone();
     let cast_loop = cast.clone();
 
     tokio::spawn(async move {
@@ -990,6 +1126,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Some(_) = eos_rx.recv() => {
                     let _guard = playback_command_lock_loop.lock().await;
+                    if let Some(mut finished) = active_play_loop.lock().await.take() {
+                        if let Some(session) = finished.finalize() {
+                            reporter_loop.report(session);
+                        }
+                    }
                     info!("Track finished, advancing queue...");
                     if let Some(next_t) = queue_loop.next_track().await {
                         // Sync now_playing with the track that is now in the queue
@@ -1009,6 +1150,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             // session ended.
                             if !cast_loop.is_active() {
                                 continue;
+                            }
+                            if let Some(mut finished) = active_play_loop.lock().await.take() {
+                                if let Some(session) = finished.finalize() {
+                                    reporter_loop.report(session);
+                                }
                             }
                             info!("Cast device finished the track, advancing queue...");
                             if let Some(next_t) = queue_loop.next_track().await {
@@ -1078,12 +1224,28 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         auth: auth.clone(),
         cast: cast.clone(),
         recent_searches: recent_searches.clone(),
-        recent_contexts: Arc::new(RwLock::new(recent_contexts)),
+        recent: recent_store.clone(),
         playback_command_lock,
         play_trigger_tx: play_tx.clone(),
         now_playing: now_playing.clone(),
         playback_error: playback_error.clone(),
         events: event_tx,
+    };
+
+    // Warm TIDAL's server-side Recently Played in the background on startup
+    // and re-sync a few seconds after every reported listen so the remote
+    // cache catches up and retires pending local overlays.
+    api::spawn_recent_sync(app_state.clone(), false);
+    let recent_sync_task = {
+        let sync_state = app_state.clone();
+        let notify = recent_sync_notify.clone();
+        tokio::spawn(async move {
+            loop {
+                notify.notified().await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                api::spawn_recent_sync(sync_state.clone(), true);
+            }
+        })
     };
 
     tokio::select! {
@@ -1092,12 +1254,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     rpc::remove_socket();
 
-    // Stop the background persistence tasks before the final flush so they
-    // cannot race on the shared `.json.tmp` paths.
+    // Stop the background persistence and sync tasks before the final flush so
+    // they cannot race on the shared `.json.tmp` paths.
+    play_tracker_task.abort();
+    recent_sync_task.abort();
     queue_persist_task.abort();
     playback_persist_task.abort();
+    let _ = play_tracker_task.await;
+    let _ = recent_sync_task.await;
     let _ = queue_persist_task.await;
     let _ = playback_persist_task.await;
+
+    if let Some(mut remaining) = active_play.lock().await.take() {
+        if let Some(session) = remaining.finalize() {
+            playback_reporter.report_now(session).await;
+        }
+    }
 
     // Flush both files once more on the way out so a stop/restart immediately
     // after a change (including while casting) is not lost.

@@ -1001,7 +1001,7 @@ fn extract_jwt_claims(token: &str) -> (u64, String) {
     (uid, cc)
 }
 
-fn base64_url_decode(input: &str) -> Vec<u8> {
+pub(crate) fn base64_url_decode(input: &str) -> Vec<u8> {
     let mut out = Vec::new();
     let mut buf = 0u32;
     let mut bits = 0;

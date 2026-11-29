@@ -27,6 +27,9 @@ pub enum Event {
     /// The queue list, its order or its context changed. The client refetches
     /// it rather than receiving a potentially huge list on every skip.
     QueueChanged,
+    /// The merged Recently Played list changed (local play or background TIDAL
+    /// sync). The client refetches `library.recent`.
+    RecentChanged,
 }
 
 #[derive(Debug, Deserialize)]
@@ -246,6 +249,7 @@ async fn writer_loop(
             event = events.recv() => match event {
                 Ok(Event::Status(data)) => json!({ "event": "status", "data": data }).to_string(),
                 Ok(Event::QueueChanged) => json!({ "event": "queue_changed" }).to_string(),
+                Ok(Event::RecentChanged) => json!({ "event": "recent_changed" }).to_string(),
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     warn!("An RPC client lagged {skipped} events; asking it to resync");
                     json!({ "event": "resync" }).to_string()
