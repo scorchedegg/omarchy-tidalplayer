@@ -235,6 +235,11 @@ struct Shared {
     // `refresh_in_flight` across the next suspend/resume cycle.
     sleep_notify: tokio::sync::Notify,
     pause_generation: AtomicU64,
+    // Bumped on every discontinuous playhead change (stream load, preloaded
+    // promotion, seek). MPRIS watches this so clients receive `Seeked` even
+    // when metadata and playback state stay unchanged — e.g. a single-track
+    // queue looping at EOS or a CLI seek.
+    position_generation: AtomicU64,
     paused_at: parking_lot::RwLock<Option<Instant>>,
     eos_signaled: AtomicBool,
     ipc_healthy: AtomicBool,
@@ -245,6 +250,10 @@ struct Shared {
 impl Shared {
     fn mark_persist_dirty(&self) {
         self.persist_dirty.store(true, Ordering::SeqCst);
+    }
+
+    fn note_position_jump(&self) {
+        self.position_generation.fetch_add(1, Ordering::SeqCst);
     }
 
     fn clear_paused(&self) {
@@ -519,6 +528,7 @@ impl MpvPlayer {
             sleep_epoch: AtomicU64::new(0),
             sleep_notify: tokio::sync::Notify::new(),
             pause_generation: AtomicU64::new(0),
+            position_generation: AtomicU64::new(0),
             paused_at: parking_lot::RwLock::new(None),
             eos_signaled: AtomicBool::new(false),
             ipc_healthy: AtomicBool::new(true),
@@ -860,6 +870,7 @@ impl MpvPlayer {
                 if play {
                     self.shared.restart_progress_window();
                 }
+                self.shared.note_position_jump();
                 // Arm the next-track preload for whatever just started. This
                 // fires from every path that loads a stream — plain Play
                 // reloads included — so no caller can forget to re-arm it.
@@ -1039,6 +1050,7 @@ impl MpvPlayer {
         self.shared.mark_playing();
         self.shared.mark_persist_dirty();
         self.shared.load_pending.store(false, Ordering::SeqCst);
+        self.shared.note_position_jump();
         // Re-arm the preload for the track after this one.
         let _ = self.shared.stream_started_tx.send(preloaded.track.clone());
         Ok(Some(preloaded.track))
@@ -1236,6 +1248,7 @@ impl MpvPlayer {
         let has_client = self.ipc.lock().is_some();
         if !loaded || !has_client || self.get_state() == PlaybackState::Stopped {
             *self.shared.saved_sleep_position.write() = Some(target);
+            self.shared.note_position_jump();
             return Ok(());
         }
 
@@ -1267,6 +1280,7 @@ impl MpvPlayer {
         let result = self.with_client(|client| client.seek(target));
         if result.is_ok() {
             *self.shared.saved_sleep_position.write() = None;
+            self.shared.note_position_jump();
         }
         result
     }
@@ -1493,6 +1507,10 @@ impl MpvPlayer {
 
     pub fn pause_generation(&self) -> u64 {
         self.shared.pause_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn position_generation(&self) -> u64 {
+        self.shared.position_generation.load(Ordering::SeqCst)
     }
 
     pub fn note_user_pause(&self) {
@@ -3083,5 +3101,41 @@ Streams:
             .await
             .expect("sleep_epoch waiter must wake promptly on pre-sleep teardown")
             .unwrap();
+    }
+
+    #[test]
+    fn position_generation_bumps_on_load_seek_and_promotion_but_not_stop() {
+        let _audio = audio_test_lock();
+        if !mpv_available() {
+            return;
+        }
+        let player = player();
+        let first = test_track("first");
+        let second = test_track("second");
+        let g0 = player.position_generation();
+
+        player
+            .play_uri(&first, &playing_wav_uri(2), FormatInfo::default())
+            .unwrap();
+        let g1 = player.position_generation();
+        assert!(g1 > g0, "play_uri must bump position_generation");
+
+        player.seek(0.5).unwrap();
+        let g2 = player.position_generation();
+        assert!(g2 > g1, "seek must bump position_generation");
+
+        player
+            .append_next(&first, &second, &playing_wav_uri(3), FormatInfo::default())
+            .unwrap();
+        assert!(player.play_preloaded().unwrap().is_some());
+        let g3 = player.position_generation();
+        assert!(g3 > g2, "play_preloaded must bump position_generation");
+
+        player.stop().unwrap();
+        assert_eq!(
+            player.position_generation(),
+            g3,
+            "stop must not bump position_generation"
+        );
     }
 }

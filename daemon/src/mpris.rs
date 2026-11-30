@@ -1,6 +1,7 @@
 use crate::mpv::{run_pipeline_op, PipelineOwner, PlaybackState, TRANSPORT_OP_TIMEOUT};
 use crate::queue::{QueueManager, QueuedPlay, TrackItem};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
@@ -45,6 +46,7 @@ pub trait MprisPlayback: PipelineOwner + Send + Sync + 'static {
     fn set_volume(&self, volume: f64);
     fn set_rate(&self, rate: f64) -> Result<(), String>;
     fn note_user_pause(&self);
+    fn position_generation(&self) -> u64;
 }
 
 pub struct MprisRoot;
@@ -100,6 +102,7 @@ pub struct MprisPlayer {
     now_playing: Arc<tokio::sync::RwLock<Option<TrackItem>>>,
     play_tx: tokio::sync::mpsc::UnboundedSender<QueuedPlay>,
     playback_command_lock: Arc<tokio::sync::Mutex<()>>,
+    last_seeked_generation: Arc<AtomicU64>,
 }
 
 impl MprisPlayer {
@@ -110,13 +113,26 @@ impl MprisPlayer {
         play_tx: tokio::sync::mpsc::UnboundedSender<QueuedPlay>,
         playback_command_lock: Arc<tokio::sync::Mutex<()>>,
     ) -> Self {
+        let initial_generation = player.position_generation();
         Self {
             player,
             queue,
             now_playing,
             play_tx,
             playback_command_lock,
+            last_seeked_generation: Arc::new(AtomicU64::new(initial_generation)),
         }
+    }
+
+    fn mark_seeked_generation(&self, generation: u64) {
+        self.last_seeked_generation
+            .store(generation, Ordering::SeqCst);
+    }
+
+    fn claim_seeked_generation(&self, generation: u64) -> bool {
+        self.last_seeked_generation
+            .swap(generation, Ordering::SeqCst)
+            != generation
     }
 
     async fn emit_seeked(
@@ -195,6 +211,7 @@ impl MprisPlayer {
             run_pipeline_op(&self.player, TRANSPORT_OP_TIMEOUT, |p| p.seek(0.0))
                 .await
                 .map_err(failed)?;
+            self.mark_seeked_generation(self.player.position_generation());
             self.emit_seeked(&emitter, 0.0).await?;
         } else if let Some(previous_track) = self.queue.prev_track_for_user().await {
             info!("MPRIS Previous: {}", previous_track.title);
@@ -279,6 +296,7 @@ impl MprisPlayer {
         })
         .await
         .map_err(failed)?;
+        self.mark_seeked_generation(self.player.position_generation());
         emitter
             .seeked(target_micros)
             .await
@@ -308,6 +326,7 @@ impl MprisPlayer {
         })
         .await
         .map_err(failed)?;
+        self.mark_seeked_generation(self.player.position_generation());
         emitter
             .seeked(target_micros)
             .await
@@ -445,6 +464,7 @@ struct PropertySnapshot {
     can_go_next: bool,
     can_go_previous: bool,
     can_seek: bool,
+    position_generation: u64,
 }
 
 async fn snapshot(mpris: &MprisPlayer) -> PropertySnapshot {
@@ -459,6 +479,7 @@ async fn snapshot(mpris: &MprisPlayer) -> PropertySnapshot {
         can_go_next,
         can_go_previous,
         can_seek: mpris.player.get_duration() > 0.0,
+        position_generation: mpris.player.position_generation(),
     }
 }
 
@@ -520,6 +541,16 @@ async fn watch_property_changes(mpris: MprisPlayer, emitter: SignalEmitter<'stat
                 break;
             }
         }
+        if current.position_generation != previous.position_generation
+            && mpris.claim_seeked_generation(current.position_generation)
+            && current.state != PlaybackState::Stopped
+        {
+            let position = mpris.player.get_position();
+            if let Err(error) = mpris.emit_seeked(&emitter, position).await {
+                warn!("Could not emit MPRIS Seeked signal: {error}");
+                break;
+            }
+        }
         previous = current;
     }
 }
@@ -567,8 +598,8 @@ async fn start_mpris_server_named(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt;
     use parking_lot::RwLock;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use zbus::{Connection, Proxy};
 
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
@@ -578,6 +609,14 @@ mod tests {
         state: RwLock<PlaybackState>,
         position: RwLock<f64>,
         volume: RwLock<f64>,
+        position_generation: AtomicU64,
+    }
+
+    impl FakePlayback {
+        fn restart_at_zero(&self) {
+            *self.position.write() = 0.0;
+            self.position_generation.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     impl MprisPlayback for FakePlayback {
@@ -592,6 +631,7 @@ mod tests {
         }
         fn seek(&self, seconds: f64) -> Result<(), String> {
             *self.position.write() = seconds;
+            self.position_generation.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         fn pause(&self) -> Result<(), String> {
@@ -629,6 +669,9 @@ mod tests {
             }
         }
         fn note_user_pause(&self) {}
+        fn position_generation(&self) -> u64 {
+            self.position_generation.load(Ordering::SeqCst)
+        }
     }
 
     impl PipelineOwner for FakePlayback {
@@ -721,6 +764,94 @@ mod tests {
                 .await
                 .unwrap(),
             "Playing"
+        );
+
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn mpris_emits_seeked_when_position_jumps_without_track_or_state_change() {
+        let test_id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let bus_name = format!(
+            "org.mpris.MediaPlayer2.tidalplayer_test_{}_{}",
+            std::process::id(),
+            test_id
+        );
+        let queue = Arc::new(QueueManager::new());
+        queue
+            .set_queue(
+                vec![TrackItem {
+                    id: "42".into(),
+                    title: "Single Track".into(),
+                    artist: "Artist".into(),
+                    duration: 180.0,
+                    ..Default::default()
+                }],
+                0,
+                None,
+            )
+            .await;
+        queue.set_repeat("all").await;
+
+        let fake_player = Arc::new(FakePlayback::default());
+        *fake_player.state.write() = PlaybackState::Playing;
+        *fake_player.position.write() = 180.0;
+
+        let (play_tx, _play_rx) = tokio::sync::mpsc::unbounded_channel();
+        let now_playing = Arc::new(tokio::sync::RwLock::new(queue.get_current_track().await));
+        let _service = start_mpris_server_named(
+            &bus_name,
+            fake_player.clone(),
+            queue.clone(),
+            now_playing.clone(),
+            play_tx,
+            Arc::new(tokio::sync::Mutex::new(())),
+        )
+        .await
+        .unwrap();
+
+        let client = Connection::session().await.unwrap();
+        let player = player_proxy(&client, &bus_name).await;
+        let mut seeked = player.receive_signal("Seeked").await.unwrap();
+
+        // Simulate a single-track repeat at EOS: state stays Playing and the
+        // queue stays on the exact same TrackItem, while the stream restarts
+        // from 0 and bumps position_generation.
+        fake_player.restart_at_zero();
+
+        let signal = tokio::time::timeout(Duration::from_secs(1), seeked.next())
+            .await
+            .expect("expected Seeked signal on same-track repeat")
+            .expect("Seeked stream closed");
+        let position_micros: i64 = signal.body().deserialize().unwrap();
+        assert_eq!(position_micros, 0);
+
+        // An external seek (e.g. CLI) also emits Seeked.
+        fake_player.seek(45.0).unwrap();
+        let signal = tokio::time::timeout(Duration::from_secs(1), seeked.next())
+            .await
+            .expect("expected Seeked signal on external seek")
+            .expect("Seeked stream closed");
+        let position_micros: i64 = signal.body().deserialize().unwrap();
+        assert_eq!(position_micros, 45_000_000);
+
+        // An MPRIS SetPosition emits Seeked once (the watcher does not double-emit).
+        let track_path = ObjectPath::try_from(track_object_path("42")).unwrap();
+        player
+            .call::<_, _, ()>("SetPosition", &(track_path, 90_000_000i64))
+            .await
+            .unwrap();
+        let signal = tokio::time::timeout(Duration::from_secs(1), seeked.next())
+            .await
+            .expect("expected Seeked signal on SetPosition")
+            .expect("Seeked stream closed");
+        let position_micros: i64 = signal.body().deserialize().unwrap();
+        assert_eq!(position_micros, 90_000_000);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), seeked.next())
+                .await
+                .is_err(),
+            "watcher must not emit a duplicate Seeked after SetPosition"
         );
 
         drop(client);

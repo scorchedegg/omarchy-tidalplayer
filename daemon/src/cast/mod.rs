@@ -239,6 +239,7 @@ pub struct CastManager {
     /// The device that was cast to last, across restarts. Only a hint for the
     /// sheet's ordering and for offering the device before mDNS answers.
     last_used: parking_lot::RwLock<Option<String>>,
+    position_generation: AtomicU64,
 }
 
 impl CastManager {
@@ -267,6 +268,7 @@ impl CastManager {
             volume: parking_lot::RwLock::new(1.0),
             unavailable_since: parking_lot::Mutex::new(HashMap::new()),
             last_used: parking_lot::RwLock::new(remembered),
+            position_generation: AtomicU64::new(0),
         })
     }
 
@@ -614,7 +616,10 @@ impl CastManager {
         // a track change must not flicker through Stopped in the panel.
         session.bridge.mark_loading(start_at);
         match self.load_into_loaded(session, track, start_at).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.position_generation.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
             Err(error) => {
                 if session.bridge.is_alive() && session.bridge.transport().is_some() {
                     // The receiver still has the previous stream: drop the
@@ -948,6 +953,11 @@ impl CastManager {
             target = target.min((duration - 0.5).max(0.0));
         }
         session.bridge.seek(target);
+        self.position_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn position_generation(&self) -> u64 {
+        self.position_generation.load(Ordering::SeqCst)
     }
 
     pub fn set_volume(self: &Arc<Self>, volume: f64) {
@@ -1190,6 +1200,12 @@ impl MprisPlayback for CastAwarePlayback {
         // Still bump the local generation: an in-flight local load must be
         // cancelled even while the device owns playback.
         MpvPlayer::note_user_pause(&self.mpv);
+    }
+
+    fn position_generation(&self) -> u64 {
+        self.mpv
+            .position_generation()
+            .wrapping_add(self.cast.position_generation())
     }
 }
 
