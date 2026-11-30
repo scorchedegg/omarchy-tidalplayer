@@ -1,4 +1,4 @@
-![TIDAL Player for Omarchy](docs/media/hero.png)
+![TIDAL Player for Omarchy](preview.png)
 
 # TIDAL Player for Omarchy
 
