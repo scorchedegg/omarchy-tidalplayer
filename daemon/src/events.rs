@@ -9,14 +9,15 @@
 //! the network. Because this daemon signs in with TIDAL's Android PKCE client,
 //! the event client identity matches the token's `cid` claim.
 
-use crate::auth::{base64_url_decode, AuthManager};
+use crate::auth::{base64_url_decode, AuthManager, AuthSessionSnapshot};
 use crate::catalogue::CatalogueManager;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
 const EVENTS_ENDPOINT: &str = "https://ec.tidal.com/api/event-batch";
@@ -24,6 +25,8 @@ const EVENT_NAME: &str = "playback_session";
 const EVENT_GROUP: &str = "play_log";
 const EVENT_VERSION: u32 = 2;
 const CONSENT_CATEGORY: &str = "NECESSARY";
+/// Maximum number of finished listens held in memory while awaiting delivery.
+const MAX_PENDING_SESSIONS: usize = 64;
 
 /// Minimum real listened duration (in seconds) before a play is reported, unless
 /// 50% of a shorter track is reached first.
@@ -32,9 +35,32 @@ const MIN_REPORT_SECONDS: f64 = 30.0;
 /// Prevents a forward scrub from immediately triggering a play report.
 const MAX_TICK_ADVANCE_SECONDS: f64 = 2.5;
 
+/// Identifies the authenticated TIDAL session that originated a listen.
+///
+/// Bound to both the originating account's `user_id` and `AuthManager`'s
+/// monotonic `auth_generation` so queued playback reports can never be sent
+/// under another account or across a logout/re-login boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackAccount {
+    pub user_id: String,
+    pub auth_generation: u64,
+}
+
+impl PlaybackAccount {
+    pub fn from_snapshot(snap: &AuthSessionSnapshot) -> Option<Self> {
+        let claims = TokenClaims::decode(&snap.access_token);
+        let user_id = resolve_user_id(&claims, snap.user_id)?;
+        Some(Self {
+            user_id,
+            auth_generation: snap.generation,
+        })
+    }
+}
+
 /// One finished listen ready to report to TIDAL.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlaybackSession {
+    pub account: PlaybackAccount,
     pub playback_session_id: String,
     pub track_id: String,
     pub quality: String,
@@ -99,6 +125,7 @@ pub fn source_from_context_ref(
 /// tracks, stops, or shuts down.
 #[derive(Debug, Clone)]
 pub struct InProgressPlay {
+    pub account: PlaybackAccount,
     pub session_id: String,
     pub track_id: String,
     pub tlid: Option<u64>,
@@ -115,7 +142,9 @@ pub struct InProgressPlay {
 }
 
 impl InProgressPlay {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
+        account: PlaybackAccount,
         track_id: String,
         tlid: Option<u64>,
         quality: String,
@@ -125,6 +154,7 @@ impl InProgressPlay {
         duration_s: f64,
     ) -> Self {
         Self::open_at(
+            account,
             track_id,
             tlid,
             quality,
@@ -138,6 +168,7 @@ impl InProgressPlay {
 
     #[allow(clippy::too_many_arguments)]
     pub fn open_at(
+        account: PlaybackAccount,
         track_id: String,
         tlid: Option<u64>,
         quality: String,
@@ -149,6 +180,7 @@ impl InProgressPlay {
     ) -> Self {
         let start = start_position_s.max(0.0);
         Self {
+            account,
             session_id: uuid_v4(),
             track_id,
             tlid,
@@ -165,9 +197,10 @@ impl InProgressPlay {
         }
     }
 
-    /// True if this in-progress play belongs to the given track + queue entry.
-    pub fn matches(&self, track_id: &str, tlid: Option<u64>) -> bool {
-        self.track_id == track_id && self.tlid == tlid
+    /// True if this in-progress play belongs to the given account, track, and
+    /// queue entry.
+    pub fn matches(&self, account: &PlaybackAccount, track_id: &str, tlid: Option<u64>) -> bool {
+        self.account == *account && self.track_id == track_id && self.tlid == tlid
     }
 
     /// Advances the listen while playback is actively running.
@@ -223,6 +256,7 @@ impl InProgressPlay {
         self.reported = true;
         let end_ts = end_ts_ms.max(self.start_ts_ms);
         Some(PlaybackSession {
+            account: self.account.clone(),
             playback_session_id: self.session_id.clone(),
             track_id: self.track_id.clone(),
             quality: self.quality.clone(),
@@ -248,14 +282,22 @@ fn normalize_quality(raw: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportOutcome {
+    Sent,
+    DroppedAccountMismatch,
+}
+
 /// Background worker that posts finished [`PlaybackSession`]s to TIDAL's event
 /// producer and notifies listeners when a report succeeds so the server-side
 /// Recently Played cache can refresh.
 #[derive(Clone)]
 pub struct PlaybackReporter {
-    tx: mpsc::UnboundedSender<PlaybackSession>,
+    pending: Arc<std::sync::Mutex<VecDeque<PlaybackSession>>>,
+    wake: Arc<Notify>,
     auth: Arc<AuthManager>,
     catalogue: Arc<CatalogueManager>,
+    endpoint: Arc<str>,
 }
 
 impl PlaybackReporter {
@@ -264,21 +306,67 @@ impl PlaybackReporter {
         catalogue: Arc<CatalogueManager>,
         on_reported: Arc<Notify>,
     ) -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel::<PlaybackSession>();
+        Self::spawn_with_endpoint(auth, catalogue, on_reported, EVENTS_ENDPOINT)
+    }
+
+    fn spawn_with_endpoint(
+        auth: Arc<AuthManager>,
+        catalogue: Arc<CatalogueManager>,
+        on_reported: Arc<Notify>,
+        endpoint: impl Into<Arc<str>>,
+    ) -> Self {
+        let pending: Arc<std::sync::Mutex<VecDeque<PlaybackSession>>> =
+            Arc::new(std::sync::Mutex::new(VecDeque::new()));
+        let wake = Arc::new(Notify::new());
+        let endpoint: Arc<str> = endpoint.into();
+        let worker_pending = pending.clone();
+        let worker_wake = wake.clone();
         let worker_auth = auth.clone();
         let worker_catalogue = catalogue.clone();
+        let worker_endpoint = endpoint.clone();
         tokio::spawn(async move {
             let app = EventClient::tidal_android();
-            while let Some(session) = rx.recv().await {
-                match send_playback_session(&worker_auth, &worker_catalogue, &session, &app).await {
-                    Ok(()) => {
+            loop {
+                let next = worker_pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop_front();
+                let Some(session) = next else {
+                    worker_wake.notified().await;
+                    continue;
+                };
+                match send_playback_session(
+                    &worker_auth,
+                    &worker_catalogue,
+                    &session,
+                    &app,
+                    &worker_endpoint,
+                )
+                .await
+                {
+                    Ok(ReportOutcome::Sent) => {
                         info!(
                             track_id = %session.track_id,
                             source_type = ?session.source_type,
                             source_id = ?session.source_id,
                             "Reported playback session to TIDAL"
                         );
-                        on_reported.notify_one();
+                        if worker_auth
+                            .session_snapshot()
+                            .await
+                            .and_then(|snap| PlaybackAccount::from_snapshot(&snap))
+                            .is_some_and(|active| active == session.account)
+                        {
+                            on_reported.notify_one();
+                        }
+                    }
+                    Ok(ReportOutcome::DroppedAccountMismatch) => {
+                        debug!(
+                            track_id = %session.track_id,
+                            origin_user_id = %session.account.user_id,
+                            origin_generation = session.account.auth_generation,
+                            "Dropped queued playback session after logout or account change"
+                        );
                     }
                     Err(e) => {
                         warn!(
@@ -290,17 +378,31 @@ impl PlaybackReporter {
             }
         });
         Self {
-            tx,
+            pending,
+            wake,
             auth,
             catalogue,
+            endpoint,
         }
     }
 
     /// Queues a finished listen for background delivery. Never blocks playback.
     pub fn report(&self, session: PlaybackSession) {
-        if self.tx.send(session).is_err() {
-            debug!("Playback reporter channel closed; dropping listen report");
+        {
+            let mut queue = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            while queue.len() >= MAX_PENDING_SESSIONS {
+                queue.pop_front();
+            }
+            queue.push_back(session);
         }
+        self.wake.notify_one();
+    }
+
+    /// Clears all queued, unsent playback sessions so listens from a logged-out
+    /// or previous account cannot remain pending in memory.
+    pub fn clear(&self) {
+        let mut queue = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        queue.clear();
     }
 
     /// Sends one finished listen inline with a bounded timeout (used on daemon
@@ -309,13 +411,23 @@ impl PlaybackReporter {
         let app = EventClient::tidal_android();
         match tokio::time::timeout(
             Duration::from_millis(1500),
-            send_playback_session(&self.auth, &self.catalogue, &session, &app),
+            send_playback_session(
+                &self.auth,
+                &self.catalogue,
+                &session,
+                &app,
+                &self.endpoint,
+            ),
         )
         .await
         {
-            Ok(Ok(())) => info!(
+            Ok(Ok(ReportOutcome::Sent)) => info!(
                 track_id = %session.track_id,
                 "Flushed playback session to TIDAL on shutdown"
+            ),
+            Ok(Ok(ReportOutcome::DroppedAccountMismatch)) => debug!(
+                track_id = %session.track_id,
+                "Dropped shutdown playback session after logout or account change"
             ),
             Ok(Err(e)) => warn!("Shutdown playback report failed: {e}"),
             Err(_) => warn!("Shutdown playback report timed out"),
@@ -323,32 +435,53 @@ impl PlaybackReporter {
     }
 }
 
+fn resolve_user_id(claims: &TokenClaims, fallback_uid: u64) -> Option<String> {
+    claims
+        .user_id
+        .clone()
+        .filter(|s| !s.is_empty() && s != "0")
+        .or_else(|| (fallback_uid != 0).then(|| fallback_uid.to_string()))
+}
+
+/// Resolves the active session's credentials for `session` under a single
+/// atomic auth snapshot, returning `None` if the user logged out, switched
+/// accounts, or started a new login generation since the listen originated.
+async fn resolve_matching_credentials(
+    auth: &AuthManager,
+    session: &PlaybackSession,
+) -> Option<(String, TokenClaims, String)> {
+    let snap = auth.session_snapshot().await?;
+    if snap.generation != session.account.auth_generation {
+        return None;
+    }
+    let claims = TokenClaims::decode(&snap.access_token);
+    let active_user_id = resolve_user_id(&claims, snap.user_id)?;
+    if active_user_id != session.account.user_id {
+        return None;
+    }
+    Some((snap.access_token, claims, active_user_id))
+}
+
 async fn send_playback_session(
     auth: &AuthManager,
     catalogue: &CatalogueManager,
     session: &PlaybackSession,
     app: &EventClient,
-) -> Result<(), String> {
-    let token = auth
-        .get_access_token()
-        .await
-        .ok_or_else(|| "not authenticated".to_string())?;
-    let fallback_uid = auth.tokens.read().await.user_id;
-    let claims = TokenClaims::decode(&token);
-    let user_id = claims
-        .user_id
-        .clone()
-        .or_else(|| (fallback_uid != 0).then(|| fallback_uid.to_string()));
+    endpoint: &str,
+) -> Result<ReportOutcome, String> {
+    let Some((token, claims, user_id)) = resolve_matching_credentials(auth, session).await else {
+        return Ok(ReportOutcome::DroppedAccountMismatch);
+    };
     let now = now_ms();
     let event_id = uuid_v4();
     let batch_id = uuid_v4();
-    let body = message_body(session, &claims, user_id.as_deref(), app, now, &event_id);
+    let body = message_body(session, &claims, Some(&user_id), app, now, &event_id);
     let headers = headers_attribute(&token, claims.client_id.as_deref(), app, now);
     let form = sqs_batch_entry(&batch_id, &body, &headers);
 
     let res = catalogue
         .http()
-        .post(EVENTS_ENDPOINT)
+        .post(endpoint)
         .form(&form)
         .send()
         .await
@@ -362,7 +495,7 @@ async fn send_playback_session(
     if text.contains("<SenderFault>true</SenderFault>") {
         return Err(format!("SQS sender fault: {}", text.trim()));
     }
-    Ok(())
+    Ok(ReportOutcome::Sent)
 }
 
 /// Access token JWT claims carried in playback reports (`uid`/`sub`, `cid`, `sid`).
@@ -549,8 +682,16 @@ mod tests {
         )
     }
 
+    fn sample_account() -> PlaybackAccount {
+        PlaybackAccount {
+            user_id: "42".to_string(),
+            auth_generation: 1,
+        }
+    }
+
     fn sample_session(source: Option<(&str, &str)>) -> PlaybackSession {
         PlaybackSession {
+            account: sample_account(),
             playback_session_id: "listen-1".to_string(),
             track_id: "12345".to_string(),
             quality: "HI_RES_LOSSLESS".to_string(),
@@ -662,7 +803,9 @@ mod tests {
 
     #[test]
     fn in_progress_play_requires_real_playback_and_rejects_seek_jumps() {
+        let account = sample_account();
         let mut play = InProgressPlay::open_at(
+            account.clone(),
             "42".into(),
             Some(1),
             "LOSSLESS".into(),
@@ -672,6 +815,23 @@ mod tests {
             240.0,
             1_000,
         );
+        assert!(play.matches(&account, "42", Some(1)));
+        assert!(!play.matches(
+            &PlaybackAccount {
+                user_id: "99".into(),
+                auth_generation: 1,
+            },
+            "42",
+            Some(1),
+        ));
+        assert!(!play.matches(
+            &PlaybackAccount {
+                user_id: "42".into(),
+                auth_generation: 2,
+            },
+            "42",
+            Some(1),
+        ));
         // A jump from 0 -> 120s is a seek, not 120s of listening.
         play.observe_playing(120.0, None, 240.0);
         assert!(!play.meets_threshold());
@@ -683,6 +843,7 @@ mod tests {
         }
         assert!(play.meets_threshold());
         let session = play.finalize_at(32_000).expect("should emit once");
+        assert_eq!(session.account, account);
         assert_eq!(session.quality, "HI_RES_LOSSLESS");
         assert_eq!(session.end_position_s, 150.0);
         assert_eq!(session.source_type.as_deref(), Some("ALBUM"));
@@ -694,6 +855,7 @@ mod tests {
     #[test]
     fn in_progress_play_accepts_half_of_short_track() {
         let mut play = InProgressPlay::open_at(
+            sample_account(),
             "42".into(),
             Some(1),
             "HIGH".into(),
@@ -737,5 +899,149 @@ mod tests {
             source_from_context_ref(None, "99"),
             (Some("TRACK".into()), Some("99".into()))
         );
+    }
+
+    fn test_tokens(uid: u64, generation: u64, sid: &str) -> crate::auth::SessionTokens {
+        crate::auth::SessionTokens {
+            access_token: fake_jwt(&format!(r#"{{"uid":{uid},"cid":8017,"sid":"{sid}"}}"#)),
+            refresh_token: "refresh".to_string(),
+            user_id: uid,
+            client_id: "6BDSRdpK9hqEBTgU".to_string(),
+            country_code: "US".to_string(),
+            expires_at: 2_000_000_000,
+            generation,
+        }
+    }
+
+    #[tokio::test]
+    async fn credentials_match_same_session_and_refresh_but_drop_after_logout_or_account_switch() {
+        let auth = AuthManager::new_for_test(test_tokens(1001, 1, "sess-a1"));
+        let snap = auth.session_snapshot().await.expect("logged in");
+        let account = PlaybackAccount::from_snapshot(&snap).expect("bound account");
+        let mut session = sample_session(Some(("ALBUM", "999")));
+        session.account = account;
+
+        // Same session matches.
+        let (tok, _, uid) = resolve_matching_credentials(&auth, &session)
+            .await
+            .expect("matching session should resolve");
+        assert_eq!(uid, "1001");
+        assert_eq!(tok, snap.access_token);
+
+        // Token refresh for the same session keeps generation & user_id and still resolves.
+        let refreshed_jwt = fake_jwt(r#"{"uid":1001,"cid":8017,"sid":"sess-a2"}"#);
+        auth.tokens.write().await.access_token = refreshed_jwt.clone();
+        let (tok, _, uid) = resolve_matching_credentials(&auth, &session)
+            .await
+            .expect("refreshed token in same session should still resolve");
+        assert_eq!(uid, "1001");
+        assert_eq!(tok, refreshed_jwt);
+
+        // Logout clears credentials and advances generation -> dropped.
+        auth.logout_in_memory().await;
+        assert!(resolve_matching_credentials(&auth, &session).await.is_none());
+
+        // Signing into a different account -> dropped (different generation & user_id).
+        *auth.tokens.write().await = test_tokens(2002, 3, "sess-b1");
+        assert!(resolve_matching_credentials(&auth, &session).await.is_none());
+
+        // Re-signing into the original account -> still dropped because generation changed.
+        *auth.tokens.write().await = test_tokens(1001, 4, "sess-a3");
+        assert!(resolve_matching_credentials(&auth, &session).await.is_none());
+
+        // Mismatched user_id even at the same generation -> dropped.
+        *auth.tokens.write().await = test_tokens(2002, 1, "sess-b2");
+        assert!(resolve_matching_credentials(&auth, &session).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reporter_clear_and_account_switch_prevent_cross_account_attribution() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let server_received = received.clone();
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                server_received.lock().unwrap().push(req);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                    .await;
+            }
+        });
+
+        let auth = Arc::new(AuthManager::new_for_test(test_tokens(1001, 1, "sess-a")));
+        let catalogue = Arc::new(CatalogueManager::new(auth.clone()));
+        let on_reported = Arc::new(Notify::new());
+        let endpoint = format!("http://{addr}/api/event-batch");
+        let reporter = PlaybackReporter::spawn_with_endpoint(
+            auth.clone(),
+            catalogue.clone(),
+            on_reported.clone(),
+            endpoint,
+        );
+
+        let snap_a = auth.session_snapshot().await.unwrap();
+        let acct_a = PlaybackAccount::from_snapshot(&snap_a).unwrap();
+
+        // 1. Report queued for Account A while Account A is active is delivered.
+        let mut session_a1 = sample_session(Some(("ALBUM", "10")));
+        session_a1.account = acct_a.clone();
+        session_a1.track_id = "track-a1".to_string();
+        reporter.report(session_a1);
+        tokio::time::timeout(Duration::from_secs(2), on_reported.notified())
+            .await
+            .expect("Account A event should be reported");
+        assert_eq!(received.lock().unwrap().len(), 1);
+        assert!(received.lock().unwrap()[0].contains("track-a1"));
+
+        // 2. Logout clears queued unsent sessions; logging into Account B must
+        //    never send Account A's event under Account B's token.
+        let mut session_a2 = sample_session(Some(("ALBUM", "20")));
+        session_a2.account = acct_a.clone();
+        session_a2.track_id = "track-a2-stale".to_string();
+        {
+            // Hold queue lock while enqueuing + logging out + clearing to model
+            // events still queued when logout runs.
+            let mut q = reporter.pending.lock().unwrap();
+            q.push_back(session_a2.clone());
+            assert_eq!(q.len(), 1);
+        }
+        auth.logout_in_memory().await;
+        reporter.clear();
+        assert_eq!(reporter.pending.lock().unwrap().len(), 0);
+
+        // Switch active auth to Account B and even re-enqueue the stale Account A
+        // session directly (simulating a race where an event was already popped
+        // before clear()): send_playback_session must still drop it.
+        *auth.tokens.write().await = test_tokens(2002, 3, "sess-b");
+        reporter.report(session_a2);
+
+        // Now queue a legitimate Account B session and wait for it to arrive;
+        // once B's event lands, A's stale event (which was ahead of it in FIFO
+        // order) must have been processed and dropped.
+        let snap_b = auth.session_snapshot().await.unwrap();
+        let acct_b = PlaybackAccount::from_snapshot(&snap_b).unwrap();
+        let mut session_b1 = sample_session(Some(("ALBUM", "30")));
+        session_b1.account = acct_b;
+        session_b1.track_id = "track-b1".to_string();
+        reporter.report(session_b1);
+
+        tokio::time::timeout(Duration::from_secs(2), on_reported.notified())
+            .await
+            .expect("Account B event should be reported");
+
+        let requests = received.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "stale Account A event must never be sent");
+        assert!(requests[1].contains("track-b1"));
+        assert!(!requests.iter().any(|r| r.contains("track-a2-stale")));
+
+        server.abort();
     }
 }

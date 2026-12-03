@@ -13,7 +13,7 @@ mod sleep;
 use api::{AppState, LocalRecentEntry, PlaybackError, RecentStore};
 use auth::AuthManager;
 use catalogue::{CatalogueManager, HomeRecentFeed, RecentItem};
-use events::{source_from_context_ref, InProgressPlay, PlaybackReporter};
+use events::{source_from_context_ref, InProgressPlay, PlaybackAccount, PlaybackReporter};
 use mpv::{
     pipeline_operation_wedged, run_pipeline_op, run_stream_op, same_queue_entry, MpvPlayer,
     PersistedPlayerState, PlaybackState, STREAM_LOAD_TIMEOUT, TRANSPORT_OP_TIMEOUT,
@@ -668,8 +668,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         catalogue.clone(),
         recent_sync_notify.clone(),
     );
-    let active_play: Arc<tokio::sync::Mutex<Option<InProgressPlay>>> =
-        Arc::new(tokio::sync::Mutex::new(None));
+    let active_play: Arc<std::sync::Mutex<Option<InProgressPlay>>> =
+        Arc::new(std::sync::Mutex::new(None));
 
     // Track real playback across both local mpv and Chromecast casting,
     // reporting listens once they meet the 30s / 50% threshold and finish.
@@ -685,11 +685,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut paused_since: Option<std::time::Instant> = None;
             loop {
                 interval.tick().await;
-                if !auth.is_logged_in().await {
+                let Some(account) = auth
+                    .session_snapshot()
+                    .await
+                    .and_then(|snap| PlaybackAccount::from_snapshot(&snap))
+                else {
                     paused_since = None;
-                    *active_play.lock().await = None;
+                    *active_play.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     continue;
-                }
+                };
 
                 let q = queue.get_state().await;
                 let current_track = q.tracks.get(q.current_index).cloned();
@@ -718,7 +722,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
 
-                let mut guard = active_play.lock().await;
+                let mut guard = active_play.lock().unwrap_or_else(|e| e.into_inner());
+                // Drop any in-progress listen from a previous session without
+                // finalizing or reporting it.
+                if guard.as_ref().is_some_and(|p| p.account != account) {
+                    *guard = None;
+                    paused_since = None;
+                }
                 match (state, current_track) {
                     (PlaybackState::Playing, Some(track)) => {
                         paused_since = None;
@@ -733,7 +743,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .unwrap_or("LOSSLESS");
                         let same = guard
                             .as_ref()
-                            .is_some_and(|p| p.matches(&track.id, track.tlid));
+                            .is_some_and(|p| p.matches(&account, &track.id, track.tlid));
                         if same {
                             if let Some(play) = guard.as_mut() {
                                 play.observe_playing(pos, resolved_quality.as_deref(), track_dur);
@@ -747,6 +757,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let (source_type, source_id) =
                                 source_from_context_ref(context_ref.as_ref(), &track.id);
                             *guard = Some(InProgressPlay::open(
+                                account,
                                 track.id,
                                 track.tlid,
                                 quality.to_string(),
@@ -1126,7 +1137,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Some(_) = eos_rx.recv() => {
                     let _guard = playback_command_lock_loop.lock().await;
-                    if let Some(mut finished) = active_play_loop.lock().await.take() {
+                    if let Some(mut finished) = active_play_loop
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
                         if let Some(session) = finished.finalize() {
                             reporter_loop.report(session);
                         }
@@ -1151,7 +1166,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             if !cast_loop.is_active() {
                                 continue;
                             }
-                            if let Some(mut finished) = active_play_loop.lock().await.take() {
+                            if let Some(mut finished) = active_play_loop
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                            {
                                 if let Some(session) = finished.finalize() {
                                     reporter_loop.report(session);
                                 }
@@ -1223,6 +1242,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         catalogue: catalogue.clone(),
         auth: auth.clone(),
         cast: cast.clone(),
+        playback_reporter: playback_reporter.clone(),
+        active_play: active_play.clone(),
         recent_searches: recent_searches.clone(),
         recent: recent_store.clone(),
         playback_command_lock,
@@ -1265,7 +1286,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _ = queue_persist_task.await;
     let _ = playback_persist_task.await;
 
-    if let Some(mut remaining) = active_play.lock().await.take() {
+    if let Some(mut remaining) = active_play
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
         if let Some(session) = remaining.finalize() {
             playback_reporter.report_now(session).await;
         }

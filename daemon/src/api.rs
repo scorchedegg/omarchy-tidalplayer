@@ -1,6 +1,7 @@
 use crate::auth::AuthManager;
 use crate::cast::CastManager;
 use crate::catalogue::{CatalogueManager, HomeRecentFeed, PlaylistItem, RecentItem, TrackPage};
+use crate::events::{InProgressPlay, PlaybackReporter};
 use crate::mpv::{run_pipeline_op, MpvPlayer, PlaybackState, TRANSPORT_OP_TIMEOUT};
 use crate::queue::{QueueManager, QueuedPlay, TrackItem};
 use serde::{Deserialize, Serialize};
@@ -290,7 +291,10 @@ async fn persist_json_atomic<T: Serialize>(filename: &str, value: &T) {
 /// `Event::RecentChanged` if the merged list changed.
 pub fn spawn_recent_sync(state: AppState, force: bool) {
     tokio::spawn(async move {
-        let uid = state.auth.tokens.read().await.user_id;
+        let Some(snap) = state.auth.session_snapshot().await else {
+            return;
+        };
+        let (auth_gen, uid) = (snap.generation, snap.user_id);
         if uid == 0 {
             return;
         }
@@ -310,8 +314,11 @@ pub fn spawn_recent_sync(state: AppState, force: bool) {
                 Ok(remote) => {
                     // Discard if the user signed out or switched accounts while
                     // the request was in flight.
-                    let current_uid = state.auth.tokens.read().await.user_id;
-                    if current_uid != uid {
+                    let current = state.auth.session_snapshot().await;
+                    if current
+                        .as_ref()
+                        .is_none_or(|c| c.generation != auth_gen || c.user_id != uid)
+                    {
                         return;
                     }
                     let (changed, local_dirty) =
@@ -346,6 +353,8 @@ pub struct AppState {
     pub catalogue: Arc<CatalogueManager>,
     pub auth: Arc<AuthManager>,
     pub cast: Arc<CastManager>,
+    pub playback_reporter: PlaybackReporter,
+    pub active_play: Arc<std::sync::Mutex<Option<InProgressPlay>>>,
     pub recent_searches: Arc<RwLock<Vec<String>>>,
     pub recent: Arc<RwLock<RecentStore>>,
     pub playback_command_lock: Arc<Mutex<()>>,
@@ -1311,10 +1320,14 @@ async fn get_lyrics(state: &AppState, params: LyricsParams) -> Value {
 
 async fn auth_pkce_start(state: &AppState) -> Value {
     let catalogue = state.catalogue.clone();
+    let active_play = state.active_play.clone();
+    let playback_reporter = state.playback_reporter.clone();
     let on_complete = std::sync::Arc::new(move || {
-        // Never carry another session's favourites or signed stream URLs into
-        // a fresh login.
+        // Never carry another session's favourites, signed stream URLs, active
+        // listen, or queued playback reports into a fresh login.
         catalogue.clear_cache();
+        *active_play.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        playback_reporter.clear();
     });
     match state.auth.start_pkce_auth(on_complete).await {
         Ok(res) => serde_json::to_value(res).unwrap_or_default(),
@@ -1327,6 +1340,8 @@ async fn auth_pkce_complete(state: &AppState, params: AuthPkceCompleteParams) ->
         Ok(success) => {
             if success {
                 state.catalogue.clear_cache();
+                *state.active_play.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                state.playback_reporter.clear();
             }
             json!({ "success": success })
         }
@@ -1376,14 +1391,22 @@ async fn get_auth_profile(state: &AppState) -> Value {
 
 async fn auth_logout(state: &AppState) -> Value {
     let _playback_guard = state.playback_command_lock.clone().lock_owned().await;
+    // Discard any in-progress listen before stopping playback so tearing down
+    // mpv/cast cannot finalize and enqueue an event for the outgoing account.
+    *state.active_play.lock().unwrap_or_else(|e| e.into_inner()) = None;
     state.cast.disconnect_for_logout().await;
     state.player.reset_for_logout();
     state.queue.clear().await;
     state.auth.logout().await;
+    // Re-clear after auth.logout() advances the session generation so any
+    // concurrent tracker tick cannot leave a stale play or queued report.
+    *state.active_play.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    state.playback_reporter.clear();
     state.catalogue.clear_cache();
     {
         state.recent_searches.write().await.clear();
         state.recent.write().await.clear();
+        *state.now_playing.write().await = None;
         *state.playback_error.write().await = None;
     }
     let _ = state.events.send(crate::rpc::Event::RecentChanged);

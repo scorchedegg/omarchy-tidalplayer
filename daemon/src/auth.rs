@@ -38,6 +38,16 @@ pub struct SessionTokens {
     pub(crate) generation: u64,
 }
 
+/// Atomic snapshot of the active TIDAL session credentials and epoch, read
+/// under a single `tokens` lock so the access token, user id, and session
+/// generation always belong to the same login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthSessionSnapshot {
+    pub generation: u64,
+    pub user_id: u64,
+    pub access_token: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PkceStartResponse {
     pub url: String,
@@ -228,6 +238,48 @@ impl AuthManager {
         } else {
             Some(tokens.access_token.clone())
         }
+    }
+
+    /// Returns the active access token, user id, and session generation read
+    /// atomically under one `tokens` lock, or `None` when logged out.
+    pub async fn session_snapshot(&self) -> Option<AuthSessionSnapshot> {
+        let tokens = self.tokens.read().await;
+        if tokens.access_token.is_empty() {
+            return None;
+        }
+        Some(AuthSessionSnapshot {
+            generation: tokens.generation,
+            user_id: tokens.user_id,
+            access_token: tokens.access_token.clone(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(tokens: SessionTokens) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("failed to build test HTTP client");
+        Self {
+            tokens: Arc::new(RwLock::new(tokens)),
+            http,
+            refresh_lock: tokio::sync::Mutex::new(()),
+            session_io_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pending_pkce: Arc::new(tokio::sync::Mutex::new(None)),
+            pkce_counter: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn logout_in_memory(&self) {
+        *self.pending_pkce.lock().await = None;
+        let _io_guard = self.session_io_lock.lock().await;
+        let mut tokens = self.tokens.write().await;
+        let next_generation = tokens.generation.wrapping_add(1);
+        *tokens = SessionTokens {
+            generation: next_generation,
+            ..SessionTokens::default()
+        };
     }
 
     /// Starts a PKCE authorization flow for TIDAL's Hi-Res DASH client and
