@@ -405,6 +405,7 @@ Item {
   property string accountUserId: ""
   property bool accountProfileLoading: false
   property int accountProfileGeneration: 0
+  property int authSessionGeneration: 0
   property double accountProfileRetryAt: 0
   // PKCE login state mirrored from daemon status events so copying the
   // redirect URL in the browser can pop the panel open immediately.
@@ -756,8 +757,11 @@ Item {
     }
     if (root.loggedIn) {
       if (root.accountEmail === "") root.refreshAccountProfile()
-    } else if (root.accountEmail !== "" || root.accountProfileLoading) {
-      root.resetAccountProfile()
+    } else {
+      if (wasLoggedIn) root.clearSessionCaches()
+      if (root.accountEmail !== "" || root.accountProfileLoading) {
+        root.resetAccountProfile()
+      }
     }
     // Cast state is independent of the local transport; a pending
     // connect/disconnect must not be overwritten by an older snapshot.
@@ -826,7 +830,7 @@ Item {
         }
       }
     }
-    if (root.recentSearches.length === 0) {
+    if (root.loggedIn && root.recentSearches.length === 0) {
       root.loadRecentSearches()
     }
     root.resolvePendingTransport()
@@ -1548,7 +1552,10 @@ Item {
       return
     }
     root.mixesPending = typeof cb === "function" ? [cb] : []
+    var sessionGen = root.authSessionGeneration
     rpc("library.mixes", {}, function(err, data) {
+      if (!root || !root.alive) return
+      if (sessionGen !== root.authSessionGeneration) return
       var waiting = root.mixesPending.slice()
       root.mixesPending = []
       var list = (!err && data && data.mixes && data.mixes.length !== undefined) ? data.mixes : []
@@ -1663,7 +1670,10 @@ Item {
       return
     }
     root.discoverPending = typeof cb === "function" ? [cb] : []
+    var sessionGen = root.authSessionGeneration
     rpc("discover", {}, function(err, data) {
+      if (!root || !root.alive) return
+      if (sessionGen !== root.authSessionGeneration) return
       var waiting = root.discoverPending.slice()
       root.discoverPending = []
       var sections = (!err && data && data.sections && data.sections.length !== undefined) ? data.sections : []
@@ -1912,7 +1922,10 @@ Item {
   }
 
   function loadRecentSearches() {
+    var sessionGen = root.authSessionGeneration
     rpc("library.searches.recent", {}, function(err, data) {
+      if (!root || !root.alive) return
+      if (sessionGen !== root.authSessionGeneration || !root.loggedIn) return
       if (!err && data && data.searches) {
         root.recentSearches = data.searches.slice(0, 6)
       }
@@ -2221,9 +2234,10 @@ Item {
   function refreshRecent(cb) {
     if (!root.alive) return
     var generation = ++root.recentRequestGeneration
+    var sessionGen = root.authSessionGeneration
     rpc("library.recent", {}, function(err, data) {
       if (!root || !root.alive) return
-      if (generation !== root.recentRequestGeneration) {
+      if (generation !== root.recentRequestGeneration || sessionGen !== root.authSessionGeneration) {
         if (cb) cb(new Error("Stale recent response"), null)
         return
       }
@@ -2590,6 +2604,24 @@ Item {
     return true
   }
 
+  function clearSessionCaches() {
+    root.authSessionGeneration++
+    root.recentRequestGeneration++
+    root.recentSearches = []
+    root.recentItems = []
+    root.shortcutItems = []
+    root.mixes = []
+    root.mixesFetchedAt = 0
+    root.mixesPending = []
+    root.discoverSections = []
+    root.discoverFetchedAt = 0
+    root.discoverPending = []
+    root.artistArtCache = ({})
+    root.lyricsCache = ({})
+    root.lyricsCacheOrder = []
+    root.lyricsPending = ({})
+  }
+
   function logout() {
     root.loggedIn = false
     root.authPending = false
@@ -2622,19 +2654,7 @@ Item {
     root.castStreamBlocked = false
     root.castPending = false
     root.castTrackPending = false
-    root.recentSearches = []
-    root.recentItems = []
-    root.shortcutItems = []
-    root.mixes = []
-    root.mixesFetchedAt = 0
-    root.mixesPending = []
-    root.discoverSections = []
-    root.discoverFetchedAt = 0
-    root.discoverPending = []
-    root.artistArtCache = ({})
-    root.lyricsCache = ({})
-    root.lyricsCacheOrder = []
-    root.lyricsPending = ({})
+    root.clearSessionCaches()
     // Open the panel directly onto the login face after the bar menu closes.
     Qt.callLater(function() {
       if (root && root.alive) root.openMini()

@@ -4,6 +4,10 @@ use crate::catalogue::{CatalogueManager, HomeRecentFeed, PlaylistItem, RecentIte
 use crate::events::{InProgressPlay, PlaybackReporter};
 use crate::mpv::{run_pipeline_op, MpvPlayer, PlaybackState, TRANSPORT_OP_TIMEOUT};
 use crate::queue::{QueueManager, QueuedPlay, TrackItem};
+use crate::state_store::{
+    clear_account_state_file, clear_account_state_files, persist_account_state,
+    prune_foreign_account_state_files,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -38,19 +42,27 @@ pub struct LocalRecentEntry {
 
 /// Holds both the local play overlay/fallback (`recent_contexts.json`) and the
 /// last synced TIDAL `SHORTCUT_LIST` + `CONTINUE_LISTEN_TO` lists
-/// (`recent_remote.json`).
+/// (`recent_remote.json`), bound in memory to their owning `owner_user_id`.
 #[derive(Debug, Default)]
 pub struct RecentStore {
+    owner_user_id: u64,
     local: Vec<LocalRecentEntry>,
     remote: Vec<RecentItem>,
     shortcuts: Vec<RecentItem>,
     remote_synced_at: Option<Instant>,
     remote_user_id: u64,
-    sync_in_flight: bool,
+    sync_in_flight_generation: Option<u64>,
 }
 
 impl RecentStore {
-    pub fn from_persisted(mut local: Vec<LocalRecentEntry>, mut feed: HomeRecentFeed) -> Self {
+    pub fn from_persisted(
+        owner_user_id: u64,
+        mut local: Vec<LocalRecentEntry>,
+        mut feed: HomeRecentFeed,
+    ) -> Self {
+        if owner_user_id == 0 {
+            return Self::default();
+        }
         for entry in &mut local {
             normalize_recent_item(&mut entry.item);
         }
@@ -64,31 +76,48 @@ impl RecentStore {
         feed.recent.truncate(MAX_RECENT_ITEMS);
         feed.shortcuts.truncate(MAX_SHORTCUT_ITEMS);
         Self {
+            owner_user_id,
             local,
             remote: feed.recent,
             shortcuts: feed.shortcuts,
             remote_synced_at: None,
             remote_user_id: 0,
-            sync_in_flight: false,
+            sync_in_flight_generation: None,
         }
     }
 
     pub fn clear(&mut self) {
+        self.owner_user_id = 0;
         self.local.clear();
         self.remote.clear();
         self.shortcuts.clear();
         self.remote_synced_at = None;
         self.remote_user_id = 0;
-        self.sync_in_flight = false;
+        self.sync_in_flight_generation = None;
+    }
+
+    pub fn clear_if_foreign(&mut self, active_user_id: u64) -> bool {
+        if self.owner_user_id != 0 && self.owner_user_id != active_user_id {
+            self.clear();
+            return true;
+        }
+        false
     }
 
     /// Records a context/track played in this plugin as a pending local
     /// overlay so the UI updates immediately before the 30 s play report and
     /// TIDAL's server-side feed catch up.
-    pub fn record_local(&mut self, mut item: RecentItem, now_secs: u64) -> bool {
+    pub fn record_local(&mut self, user_id: u64, mut item: RecentItem, now_secs: u64) -> bool {
+        if user_id == 0 {
+            return false;
+        }
         normalize_recent_item(&mut item);
         if item.id.is_empty() || item.title.is_empty() {
             return false;
+        }
+        if self.owner_user_id != user_id {
+            self.clear();
+            self.owner_user_id = user_id;
         }
         let remote_head = self
             .remote
@@ -119,6 +148,13 @@ impl RecentStore {
         now: Instant,
         now_secs: u64,
     ) -> (bool, bool) {
+        if user_id == 0 {
+            return (false, false);
+        }
+        if self.owner_user_id != user_id {
+            self.clear();
+            self.owner_user_id = user_id;
+        }
         for item in &mut feed.recent {
             normalize_recent_item(item);
         }
@@ -168,6 +204,24 @@ impl RecentStore {
         )
     }
 
+    /// Returns the merged Recently Played list (max 10) for `user_id`, or an
+    /// empty list if logged out or owned by a different account.
+    pub fn merged_items_for(&self, user_id: u64, now_secs: u64) -> Vec<RecentItem> {
+        if user_id == 0 || self.owner_user_id != user_id {
+            return Vec::new();
+        }
+        self.merged_items(now_secs)
+    }
+
+    /// Returns TIDAL's 6-card `SHORTCUT_LIST` ("Most played") for `user_id`, or
+    /// an empty list if logged out or owned by a different account.
+    pub fn shortcut_items_for(&self, user_id: u64) -> Vec<RecentItem> {
+        if user_id == 0 || self.owner_user_id != user_id {
+            return Vec::new();
+        }
+        self.shortcuts.clone()
+    }
+
     /// Returns the merged Recently Played list (max 10): fresh pending local
     /// plays overlaid on top of TIDAL's `CONTINUE_LISTEN_TO` list, falling
     /// back to persisted local history when no remote list has been cached yet.
@@ -200,11 +254,6 @@ impl RecentStore {
         out
     }
 
-    /// Returns TIDAL's 6-card `SHORTCUT_LIST` ("Most played").
-    pub fn shortcut_items(&self) -> Vec<RecentItem> {
-        self.shortcuts.clone()
-    }
-
     pub fn local_snapshot(&self) -> Vec<LocalRecentEntry> {
         self.local.clone()
     }
@@ -216,16 +265,75 @@ impl RecentStore {
         }
     }
 
-    fn needs_sync(&self, user_id: u64, force: bool, now: Instant) -> bool {
-        if self.sync_in_flight || user_id == 0 {
+    fn needs_sync(&self, user_id: u64, auth_gen: u64, force: bool, now: Instant) -> bool {
+        if user_id == 0 || self.sync_in_flight_generation == Some(auth_gen) {
             return false;
         }
-        if force || self.remote_user_id != user_id {
+        if force || self.owner_user_id != user_id || self.remote_user_id != user_id {
             return true;
         }
         match self.remote_synced_at {
             Some(at) => now.saturating_duration_since(at) >= RECENT_SYNC_STALE,
             None => true,
+        }
+    }
+}
+
+/// Account-bound in-memory store for recent search queries.
+#[derive(Debug, Default)]
+pub struct RecentSearchesStore {
+    owner_user_id: u64,
+    queries: Vec<String>,
+}
+
+impl RecentSearchesStore {
+    pub fn from_persisted(owner_user_id: u64, mut queries: Vec<String>) -> Self {
+        if owner_user_id == 0 {
+            return Self::default();
+        }
+        queries.truncate(MAX_RECENT_SEARCHES);
+        Self {
+            owner_user_id,
+            queries,
+        }
+    }
+
+    pub fn queries_for(&self, user_id: u64) -> Vec<String> {
+        if user_id == 0 || self.owner_user_id != user_id {
+            return Vec::new();
+        }
+        let mut out = self.queries.clone();
+        out.truncate(MAX_RECENT_SEARCHES);
+        out
+    }
+
+    pub fn add(&mut self, user_id: u64, query: String) -> Option<Vec<String>> {
+        if user_id == 0 {
+            return None;
+        }
+        let q = query.trim().to_string();
+        if q.is_empty() {
+            return None;
+        }
+        if self.owner_user_id != user_id {
+            self.queries.clear();
+            self.owner_user_id = user_id;
+        }
+        self.queries
+            .retain(|s| s.to_lowercase() != q.to_lowercase());
+        self.queries.insert(0, q);
+        self.queries.truncate(MAX_RECENT_SEARCHES);
+        Some(self.queries.clone())
+    }
+
+    pub fn clear(&mut self) {
+        self.owner_user_id = 0;
+        self.queries.clear();
+    }
+
+    pub fn clear_if_foreign(&mut self, active_user_id: u64) {
+        if self.owner_user_id != 0 && self.owner_user_id != active_user_id {
+            self.clear();
         }
     }
 }
@@ -276,19 +384,10 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-async fn persist_json_atomic<T: Serialize>(filename: &str, value: &T) {
-    if let Ok(data) = serde_json::to_vec(value) {
-        let path = AuthManager::state_dir().join(filename);
-        let tmp = path.with_extension("json.tmp");
-        if tokio::fs::write(&tmp, data).await.is_ok() {
-            let _ = tokio::fs::rename(&tmp, &path).await;
-        }
-    }
-}
-
 /// Triggers a non-blocking background refresh of TIDAL's `CONTINUE_LISTEN_TO`
-/// shelf. Deduplicated per daemon via `sync_in_flight`; broadcasts
-/// `Event::RecentChanged` if the merged list changed.
+/// shelf. Deduplicated per session generation; broadcasts
+/// `Event::RecentChanged` if the merged list changed and persists under
+/// `state_io_lock` only while the originating session is still active.
 pub fn spawn_recent_sync(state: AppState, force: bool) {
     tokio::spawn(async move {
         let Some(snap) = state.auth.session_snapshot().await else {
@@ -300,16 +399,18 @@ pub fn spawn_recent_sync(state: AppState, force: bool) {
         }
         {
             let mut store = state.recent.write().await;
-            if !store.needs_sync(uid, force, Instant::now()) {
+            if !store.needs_sync(uid, auth_gen, force, Instant::now()) {
                 return;
             }
-            store.sync_in_flight = true;
+            store.sync_in_flight_generation = Some(auth_gen);
         }
 
         let fetched = state.catalogue.get_recently_played().await;
         let (changed, local_to_save, remote_to_save) = {
             let mut store = state.recent.write().await;
-            store.sync_in_flight = false;
+            if store.sync_in_flight_generation == Some(auth_gen) {
+                store.sync_in_flight_generation = None;
+            }
             match fetched {
                 Ok(remote) => {
                     // Discard if the user signed out or switched accounts while
@@ -334,13 +435,38 @@ pub fn spawn_recent_sync(state: AppState, force: bool) {
             }
         };
 
+        let state_dir = AuthManager::state_dir();
         if let Some(remote) = remote_to_save {
-            persist_json_atomic("recent_remote.json", &remote).await;
+            persist_account_state(
+                &state.auth,
+                &state.state_io_lock,
+                &state_dir,
+                "recent_remote.json",
+                auth_gen,
+                uid,
+                &remote,
+            )
+            .await;
         }
         if let Some(local) = local_to_save {
-            persist_json_atomic("recent_contexts.json", &local).await;
+            persist_account_state(
+                &state.auth,
+                &state.state_io_lock,
+                &state_dir,
+                "recent_contexts.json",
+                auth_gen,
+                uid,
+                &local,
+            )
+            .await;
         }
-        if changed {
+        if changed
+            && state
+                .auth
+                .session_snapshot()
+                .await
+                .is_some_and(|c| c.generation == auth_gen && c.user_id == uid)
+        {
             let _ = state.events.send(crate::rpc::Event::RecentChanged);
         }
     });
@@ -355,8 +481,11 @@ pub struct AppState {
     pub cast: Arc<CastManager>,
     pub playback_reporter: PlaybackReporter,
     pub active_play: Arc<std::sync::Mutex<Option<InProgressPlay>>>,
-    pub recent_searches: Arc<RwLock<Vec<String>>>,
+    pub recent_searches: Arc<RwLock<RecentSearchesStore>>,
     pub recent: Arc<RwLock<RecentStore>>,
+    /// Serializes all persisted per-account state writes and logout/login
+    /// deletions so no background writer can recreate a file after logout.
+    pub state_io_lock: Arc<Mutex<()>>,
     pub playback_command_lock: Arc<Mutex<()>>,
     pub play_trigger_tx: tokio::sync::mpsc::UnboundedSender<QueuedPlay>,
     pub now_playing: Arc<RwLock<Option<TrackItem>>>,
@@ -602,13 +731,15 @@ pub async fn status_json(state: &AppState, include_position: bool) -> Value {
         None => json!({ "active": false }),
     };
     let (shuffle, repeat_mode) = state.queue.playback_settings().await;
-    let logged_in = state.auth.is_logged_in().await;
-    // Copy out the token fields instead of holding the read guard: the
-    // favorite lookup below can trigger a token refresh (write lock) and the
-    // two locks would deadlock on the same task.
-    let (user_id, country_code) = {
+    // Copy out the token fields under one lock instead of holding the read
+    // guard across the favorite lookup below.
+    let (logged_in, user_id, country_code) = {
         let tokens = state.auth.tokens.read().await;
-        (tokens.user_id, tokens.country_code.clone())
+        (
+            !tokens.access_token.is_empty(),
+            tokens.user_id,
+            tokens.country_code.clone(),
+        )
     };
 
     let favorite = if let Some(ref t) = track {
@@ -885,9 +1016,10 @@ async fn handle_action(state: &AppState, req: ActionRequest) -> Value {
 }
 
 async fn handle_play(state: &AppState, req: PlayRequest) -> Value {
-    let mut recent_to_record = None;
+    let mut recent_to_record: Option<(u64, u64, RecentItem)> = None;
     let result = {
         let _playback_guard = state.playback_command_lock.clone().lock_owned().await;
+        let auth_snap = state.auth.session_snapshot().await;
         if let Some(track) = state
             .queue
             .set_queue(req.tracks, req.index, req.context)
@@ -906,7 +1038,9 @@ async fn handle_play(state: &AppState, req: PlayRequest) -> Value {
                     "own": context.own
                 });
                 state.queue.set_context_ref(Some(context_ref)).await;
-                recent_to_record = Some(context);
+                if let Some(snap) = auth_snap.filter(|s| s.user_id != 0) {
+                    recent_to_record = Some((snap.generation, snap.user_id, context));
+                }
             }
             // Update now_playing early so MPRIS clients see the new track immediately
             // (queue is source of truth; this keeps now_playing in sync for any direct readers).
@@ -919,8 +1053,8 @@ async fn handle_play(state: &AppState, req: PlayRequest) -> Value {
             json!({ "ok": false, "error": "No track found" })
         }
     };
-    if let Some(context) = recent_to_record {
-        record_recent_context(state, context).await;
+    if let Some((auth_gen, uid, context)) = recent_to_record {
+        record_recent_context(state, auth_gen, uid, context).await;
     }
     result
 }
@@ -991,9 +1125,15 @@ async fn get_mixes(state: &AppState) -> Value {
 }
 
 async fn get_playlists(state: &AppState) -> Value {
+    let uid = state
+        .auth
+        .session_snapshot()
+        .await
+        .map(|s| s.user_id)
+        .unwrap_or(0);
     match state.catalogue.get_playlists().await {
         Ok(mut playlists) => {
-            let recent = state.recent.read().await.merged_items(now_secs());
+            let recent = state.recent.read().await.merged_items_for(uid, now_secs());
             sort_playlists_by_recent(&mut playlists, &recent);
             json!({ "playlists": playlists })
         }
@@ -1202,24 +1342,52 @@ async fn toggle_favorite(state: &AppState, req: FavoriteRequest) -> Value {
 }
 
 async fn get_recent(state: &AppState) -> Value {
+    let Some(snap) = state.auth.session_snapshot().await.filter(|s| s.user_id != 0) else {
+        return json!({ "items": [], "shortcuts": [] });
+    };
     let (items, shortcuts) = {
         let store = state.recent.read().await;
-        (store.merged_items(now_secs()), store.shortcut_items())
+        (
+            store.merged_items_for(snap.user_id, now_secs()),
+            store.shortcut_items_for(snap.user_id),
+        )
     };
     spawn_recent_sync(state.clone(), false);
     json!({ "items": items, "shortcuts": shortcuts })
 }
 
-async fn record_recent_context(state: &AppState, item: RecentItem) {
+async fn record_recent_context(state: &AppState, auth_gen: u64, uid: u64, item: RecentItem) {
+    if uid == 0 {
+        return;
+    }
     let local_to_save = {
         let mut store = state.recent.write().await;
-        if !store.record_local(item, now_secs()) {
+        let current = state.auth.session_snapshot().await;
+        if current
+            .as_ref()
+            .is_none_or(|c| c.generation != auth_gen || c.user_id != uid)
+        {
+            return;
+        }
+        if !store.record_local(uid, item, now_secs()) {
             return;
         }
         store.local_snapshot()
     };
-    let _ = state.events.send(crate::rpc::Event::RecentChanged);
-    persist_json_atomic("recent_contexts.json", &local_to_save).await;
+    let state_dir = AuthManager::state_dir();
+    if persist_account_state(
+        &state.auth,
+        &state.state_io_lock,
+        &state_dir,
+        "recent_contexts.json",
+        auth_gen,
+        uid,
+        &local_to_save,
+    )
+    .await
+    {
+        let _ = state.events.send(crate::rpc::Event::RecentChanged);
+    }
 }
 
 async fn get_artist(state: &AppState, params: IdParams) -> Value {
@@ -1318,16 +1486,64 @@ async fn get_lyrics(state: &AppState, params: LyricsParams) -> Value {
     }
 }
 
+async fn cleanup_after_login(state: &AppState, previous_uid: u64) {
+    state.catalogue.clear_cache();
+    *state.active_play.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    state.playback_reporter.clear();
+
+    let active_uid = state
+        .auth
+        .session_snapshot()
+        .await
+        .map(|s| s.user_id)
+        .unwrap_or(0);
+
+    if previous_uid != 0 && previous_uid != active_uid {
+        let _playback_guard = state.playback_command_lock.clone().lock_owned().await;
+        state.cast.disconnect_for_logout().await;
+        state.player.reset_for_logout();
+        state.queue.clear().await;
+        *state.now_playing.write().await = None;
+        *state.playback_error.write().await = None;
+    }
+
+    let recent_cleared = {
+        state
+            .recent_searches
+            .write()
+            .await
+            .clear_if_foreign(active_uid);
+        state.recent.write().await.clear_if_foreign(active_uid)
+    };
+    prune_foreign_account_state_files(&state.state_io_lock, &AuthManager::state_dir(), active_uid)
+        .await;
+    if recent_cleared {
+        let _ = state.events.send(crate::rpc::Event::RecentChanged);
+    }
+}
+
 async fn auth_pkce_start(state: &AppState) -> Value {
-    let catalogue = state.catalogue.clone();
-    let active_play = state.active_play.clone();
-    let playback_reporter = state.playback_reporter.clone();
+    let previous_uid = state
+        .auth
+        .session_snapshot()
+        .await
+        .map(|s| s.user_id)
+        .unwrap_or(0);
+    let state_for_complete = state.clone();
     let on_complete = std::sync::Arc::new(move || {
-        // Never carry another session's favourites, signed stream URLs, active
-        // listen, or queued playback reports into a fresh login.
-        catalogue.clear_cache();
-        *active_play.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        playback_reporter.clear();
+        // Immediately clear synchronous session caches, then prune any foreign
+        // in-memory/on-disk state if this login switched accounts without an
+        // explicit logout.
+        state_for_complete.catalogue.clear_cache();
+        *state_for_complete
+            .active_play
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        state_for_complete.playback_reporter.clear();
+        let async_state = state_for_complete.clone();
+        tokio::spawn(async move {
+            cleanup_after_login(&async_state, previous_uid).await;
+        });
     });
     match state.auth.start_pkce_auth(on_complete).await {
         Ok(res) => serde_json::to_value(res).unwrap_or_default(),
@@ -1336,12 +1552,16 @@ async fn auth_pkce_start(state: &AppState) -> Value {
 }
 
 async fn auth_pkce_complete(state: &AppState, params: AuthPkceCompleteParams) -> Value {
+    let previous_uid = state
+        .auth
+        .session_snapshot()
+        .await
+        .map(|s| s.user_id)
+        .unwrap_or(0);
     match state.auth.complete_pkce_auth(&params.redirect_url).await {
         Ok(success) => {
             if success {
-                state.catalogue.clear_cache();
-                *state.active_play.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                state.playback_reporter.clear();
+                cleanup_after_login(state, previous_uid).await;
             }
             json!({ "success": success })
         }
@@ -1359,11 +1579,20 @@ async fn auth_pkce_cancel(state: &AppState) -> Value {
 }
 
 async fn get_auth_profile(state: &AppState) -> Value {
-    if !state.auth.is_logged_in().await {
+    let Some(snap) = state.auth.session_snapshot().await else {
         return json!({ "logged_in": false });
-    }
+    };
     match state.catalogue.get_user_profile().await {
         Ok(profile) => {
+            // Discard if the user logged out or switched accounts while the
+            // profile request was in flight.
+            let current = state.auth.session_snapshot().await;
+            if current
+                .as_ref()
+                .is_none_or(|c| c.generation != snap.generation || c.user_id != snap.user_id)
+            {
+                return json!({ "logged_in": false });
+            }
             let email = profile.get("email").and_then(|v| v.as_str()).unwrap_or("");
             let username = profile
                 .get("username")
@@ -1376,10 +1605,9 @@ async fn get_auth_profile(state: &AppState) -> Value {
             .unwrap_or_default();
             // The account id anchors the web profile link
             // (https://tidal.com/user/<id>) in the widget context menu.
-            let user_id = state.auth.tokens.read().await.user_id;
             json!({
                 "logged_in": true,
-                "id": user_id,
+                "id": snap.user_id,
                 "email": email,
                 "username": username,
                 "avatar_url": avatar_url
@@ -1399,7 +1627,8 @@ async fn auth_logout(state: &AppState) -> Value {
     state.queue.clear().await;
     state.auth.logout().await;
     // Re-clear after auth.logout() advances the session generation so any
-    // concurrent tracker tick cannot leave a stale play or queued report.
+    // concurrent tracker tick or sync task cannot leave a stale play, queue
+    // entry, or cached file behind.
     *state.active_play.lock().unwrap_or_else(|e| e.into_inner()) = None;
     state.playback_reporter.clear();
     state.catalogue.clear_cache();
@@ -1410,55 +1639,61 @@ async fn auth_logout(state: &AppState) -> Value {
         *state.playback_error.write().await = None;
     }
     let _ = state.events.send(crate::rpc::Event::RecentChanged);
-    let state_dir = AuthManager::state_dir();
-    for name in [
-        "queue.json",
-        "playback.json",
-        "recent_searches.json",
-        "recent_contexts.json",
-        "recent_remote.json",
-    ] {
-        let _ = tokio::fs::remove_file(state_dir.join(name)).await;
-    }
+    clear_account_state_files(&state.state_io_lock, &AuthManager::state_dir()).await;
     json!({ "ok": true })
 }
 
 const MAX_RECENT_SEARCHES: usize = 6;
 
 async fn get_recent_searches(state: &AppState) -> Value {
-    let mut searches = state.recent_searches.read().await.clone();
-    searches.truncate(MAX_RECENT_SEARCHES);
+    let Some(snap) = state.auth.session_snapshot().await.filter(|s| s.user_id != 0) else {
+        return json!({ "searches": [] });
+    };
+    let searches = state.recent_searches.read().await.queries_for(snap.user_id);
     json!({ "searches": searches })
 }
 
 async fn add_recent_search(state: &AppState, req: AddSearchRequest) -> Value {
-    if !req.query.trim().is_empty() {
-        let q = req.query.trim().to_string();
-        let data = {
-            let mut list = state.recent_searches.write().await;
-            list.retain(|s| s.to_lowercase() != q.to_lowercase());
-            list.insert(0, q);
-            list.truncate(MAX_RECENT_SEARCHES);
-            serde_json::to_vec(&*list)
-        };
-        if let Ok(data) = data {
-            let path = AuthManager::state_dir().join("recent_searches.json");
-            let tmp = path.with_extension("json.tmp");
-            if tokio::fs::write(&tmp, data).await.is_ok() {
-                let _ = tokio::fs::rename(&tmp, &path).await;
-            }
+    let Some(snap) = state.auth.session_snapshot().await.filter(|s| s.user_id != 0) else {
+        return json!({ "ok": true });
+    };
+    let updated = {
+        let mut store = state.recent_searches.write().await;
+        let current = state.auth.session_snapshot().await;
+        if current
+            .as_ref()
+            .is_none_or(|c| c.generation != snap.generation || c.user_id != snap.user_id)
+        {
+            return json!({ "ok": true });
         }
+        store.add(snap.user_id, req.query)
+    };
+    if let Some(queries) = updated {
+        persist_account_state(
+            &state.auth,
+            &state.state_io_lock,
+            &AuthManager::state_dir(),
+            "recent_searches.json",
+            snap.generation,
+            snap.user_id,
+            &queries,
+        )
+        .await;
     }
     json!({ "ok": true })
 }
 
 async fn clear_recent_searches(state: &AppState) -> Value {
     {
-        let mut list = state.recent_searches.write().await;
-        list.clear();
+        let mut store = state.recent_searches.write().await;
+        store.clear();
     }
-    let path = AuthManager::state_dir().join("recent_searches.json");
-    let _ = tokio::fs::remove_file(path).await;
+    clear_account_state_file(
+        &state.state_io_lock,
+        &AuthManager::state_dir(),
+        "recent_searches.json",
+    )
+    .await;
     json!({ "ok": true })
 }
 
@@ -1571,21 +1806,25 @@ mod tests {
     #[test]
     fn recent_store_moves_duplicates_to_front_and_keeps_types_distinct() {
         let mut store = RecentStore::default();
-        assert!(store.record_local(recent("album", "1"), 100));
-        assert!(store.record_local(recent("playlist", "1"), 101));
-        let merged = store.merged_items(101);
+        assert!(store.record_local(42, recent("album", "1"), 100));
+        assert!(store.record_local(42, recent("playlist", "1"), 101));
+        let merged = store.merged_items_for(42, 101);
         assert_eq!(merged[0].item_type, "playlist");
         assert_eq!(merged[1].item_type, "album");
+        // Another account (or logged out) never sees user 42's history.
+        assert!(store.merged_items_for(99, 101).is_empty());
+        assert!(store.merged_items_for(0, 101).is_empty());
     }
 
     #[test]
     fn recent_store_rejects_invalid_items_and_caps_at_ten() {
         let mut store = RecentStore::default();
-        assert!(!store.record_local(recent("playlist", ""), 100));
+        assert!(!store.record_local(0, recent("playlist", "1"), 100));
+        assert!(!store.record_local(42, recent("playlist", ""), 100));
         for index in 0..15 {
-            assert!(store.record_local(recent("playlist", &index.to_string()), 100 + index));
+            assert!(store.record_local(42, recent("playlist", &index.to_string()), 100 + index));
         }
-        let merged = store.merged_items(115);
+        let merged = store.merged_items_for(42, 115);
         assert_eq!(merged.len(), 10);
         assert_eq!(merged[0].id, "14");
         assert_eq!(merged[9].id, "5");
@@ -1594,12 +1833,13 @@ mod tests {
     #[test]
     fn recent_store_overlays_local_play_until_remote_catches_up_or_moves() {
         let mut store = RecentStore::from_persisted(
+            42,
             Vec::new(),
             feed(vec![recent("album", "remote-1"), recent("playlist", "remote-2")]),
         );
         // Play album-local here: immediately shows at slot 0 ahead of remote.
-        assert!(store.record_local(recent("album", "local-1"), 1_000));
-        let merged = store.merged_items(1_005);
+        assert!(store.record_local(42, recent("album", "local-1"), 1_000));
+        let merged = store.merged_items_for(42, 1_005);
         assert_eq!(
             merged.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
             vec!["local-1", "remote-1", "remote-2"]
@@ -1614,7 +1854,7 @@ mod tests {
             1_010,
         );
         assert!(!changed);
-        assert_eq!(store.merged_items(1_010)[0].id, "local-1");
+        assert_eq!(store.merged_items_for(42, 1_010)[0].id, "local-1");
 
         // Remote sync shows another device played `phone-1`: clears stale local
         // overlay so the newer cross-device play sits at slot 0.
@@ -1632,7 +1872,7 @@ mod tests {
         assert!(local_dirty);
         assert_eq!(
             store
-                .merged_items(1_020)
+                .merged_items_for(42, 1_020)
                 .iter()
                 .map(|i| i.id.as_str())
                 .collect::<Vec<_>>(),
@@ -1642,8 +1882,9 @@ mod tests {
 
     #[test]
     fn recent_store_deduplicates_artist_top_tracks_against_remote_artist() {
-        let mut store = RecentStore::from_persisted(Vec::new(), feed(vec![recent("album", "1")]));
-        store.record_local(recent("artistTopTracks", "77"), 1_000);
+        let mut store =
+            RecentStore::from_persisted(42, Vec::new(), feed(vec![recent("album", "1")]));
+        store.record_local(42, recent("artistTopTracks", "77"), 1_000);
         // TIDAL reports the same artist as type "artist" at head.
         let (_, local_dirty) = store.apply_remote(
             feed(vec![recent("artist", "77"), recent("album", "1")]),
@@ -1652,7 +1893,7 @@ mod tests {
             1_060,
         );
         assert!(local_dirty);
-        let merged = store.merged_items(1_060);
+        let merged = store.merged_items_for(42, 1_060);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].item_type, "artist");
         assert_eq!(merged[0].id, "77");
@@ -1666,9 +1907,9 @@ mod tests {
             pending: false,
             remote_head_at_play: None,
         };
-        let mut store = RecentStore::from_persisted(vec![legacy], HomeRecentFeed::default());
-        // Offline / pre-first-sync fallback uses legacy local entries.
-        assert_eq!(store.merged_items(1_000)[0].id, "old");
+        let mut store = RecentStore::from_persisted(42, vec![legacy], HomeRecentFeed::default());
+        // Offline / pre-first-sync fallback uses persisted local entries for the owning account.
+        assert_eq!(store.merged_items_for(42, 1_000)[0].id, "old");
 
         // Once remote arrives, legacy entries stay out of the overlay, and
         // unconfirmed local plays expire after RECENT_OVERLAY_TTL_SECS.
@@ -1681,13 +1922,45 @@ mod tests {
             Instant::now(),
             1_000,
         );
-        assert_eq!(store.shortcut_items().len(), 1);
-        assert_eq!(store.shortcut_items()[0].id, "short-1");
-        store.record_local(recent("track", "skipped"), 1_000);
-        assert_eq!(store.merged_items(1_005)[0].id, "skipped");
+        assert_eq!(store.shortcut_items_for(42).len(), 1);
+        assert_eq!(store.shortcut_items_for(42)[0].id, "short-1");
+        assert!(store.shortcut_items_for(99).is_empty());
+        store.record_local(42, recent("track", "skipped"), 1_000);
+        assert_eq!(store.merged_items_for(42, 1_005)[0].id, "skipped");
         assert_eq!(
-            store.merged_items(1_000 + RECENT_OVERLAY_TTL_SECS + 1)[0].id,
+            store.merged_items_for(42, 1_000 + RECENT_OVERLAY_TTL_SECS + 1)[0].id,
             "remote"
         );
+    }
+
+    #[test]
+    fn recent_and_search_stores_isolate_accounts_on_switch() {
+        let mut recent_store = RecentStore::from_persisted(
+            0,
+            Vec::new(),
+            feed(vec![recent("album", "should-be-dropped")]),
+        );
+        assert!(recent_store.merged_items(100).is_empty());
+
+        assert!(recent_store.record_local(1001, recent("album", "a-1"), 100));
+        assert_eq!(recent_store.merged_items_for(1001, 100).len(), 1);
+        assert!(recent_store.merged_items_for(2002, 100).is_empty());
+
+        // Switching to user 2002 clears user 1001's data.
+        recent_store.apply_remote(
+            feed(vec![recent("album", "b-1")]),
+            2002,
+            Instant::now(),
+            101,
+        );
+        assert!(recent_store.merged_items_for(1001, 101).is_empty());
+        assert_eq!(recent_store.merged_items_for(2002, 101)[0].id, "b-1");
+
+        let mut searches = super::RecentSearchesStore::from_persisted(1001, vec!["jazz".into()]);
+        assert_eq!(searches.queries_for(1001), vec!["jazz".to_string()]);
+        assert!(searches.queries_for(2002).is_empty());
+        assert!(searches.queries_for(0).is_empty());
+        searches.clear_if_foreign(2002);
+        assert!(searches.queries_for(1001).is_empty());
     }
 }

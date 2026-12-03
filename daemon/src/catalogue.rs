@@ -5,7 +5,10 @@ use futures::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -126,6 +129,8 @@ struct Stream {
 /// bounded in count and age, and a load failure drops the entry so the next
 /// attempt fetches fresh instead of retrying a dead URL.
 struct RecentStream {
+    auth_generation: u64,
+    user_id: u64,
     url: String,
     format: FormatInfo,
     fetched: Instant,
@@ -144,11 +149,15 @@ struct RecentStreams {
 }
 
 impl RecentStreams {
-    /// The remembered stream for `track_id`, if it is fresh and its manifest is
-    /// still on disk.
-    fn get(&self, track_id: &str) -> Option<(String, FormatInfo)> {
+    /// The remembered stream for `track_id`, if it belongs to the active
+    /// `(auth_generation, user_id)`, is fresh, and its manifest is still on disk.
+    fn get(&self, track_id: &str, auth_generation: u64, user_id: u64) -> Option<(String, FormatInfo)> {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let entry = entries.get(track_id)?;
+        if entry.auth_generation != auth_generation || entry.user_id != user_id {
+            entries.remove(track_id);
+            return None;
+        }
         if entry.fetched.elapsed() > RECENT_STREAM_MAX_AGE {
             entries.remove(track_id);
             return None;
@@ -165,13 +174,22 @@ impl RecentStreams {
         Some((entry.url.clone(), entry.format.clone()))
     }
 
-    fn store(&self, track_id: &str, url: &str, format: &FormatInfo) {
+    fn store(
+        &self,
+        track_id: &str,
+        auth_generation: u64,
+        user_id: u64,
+        url: &str,
+        format: &FormatInfo,
+    ) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|_, entry| entry.fetched.elapsed() <= RECENT_STREAM_MAX_AGE);
         entries.remove(track_id);
         entries.insert(
             track_id.to_string(),
             RecentStream {
+                auth_generation,
+                user_id,
                 url: url.to_string(),
                 format: format.clone(),
                 fetched: Instant::now(),
@@ -251,6 +269,11 @@ pub struct CatalogueManager {
     mixes_fetch: tokio::sync::Mutex<()>,
     /// Cached expanded "View all" pages for Discover sections.
     discover_section_cache: Mutex<HashMap<String, DiscoverSectionCacheEntry>>,
+    /// Bumped under `manifest_io_lock` whenever `clear_cache()` runs so an
+    /// in-flight fetch cannot repopulate memory caches or recreate a DASH
+    /// manifest after logout or account switch.
+    cache_epoch: AtomicU64,
+    manifest_io_lock: Mutex<()>,
 }
 
 struct MixesCache {
@@ -419,7 +442,19 @@ impl CatalogueManager {
             mixes_cache: Mutex::new(None),
             mixes_fetch: tokio::sync::Mutex::new(()),
             discover_section_cache: Mutex::new(HashMap::new()),
+            cache_epoch: AtomicU64::new(0),
+            manifest_io_lock: Mutex::new(()),
         }
+    }
+
+    async fn session_matches(&self, epoch: u64, auth_gen: u64, uid: u64) -> bool {
+        if self.cache_epoch.load(Ordering::SeqCst) != epoch {
+            return false;
+        }
+        self.auth
+            .session_snapshot()
+            .await
+            .is_some_and(|s| s.generation == auth_gen && s.user_id == uid)
     }
 
     pub fn format_art_url(hash: Option<&str>, size: u32) -> Option<String> {
@@ -690,12 +725,28 @@ impl CatalogueManager {
     /// stream is remembered briefly so a Previous back to it skips the round
     /// trip and the format badge lands immediately.
     pub async fn get_stream_url(&self, track_id: &str) -> Result<(String, FormatInfo), String> {
-        if let Some(hit) = self.recent_streams.get(track_id) {
+        let snap = self
+            .auth
+            .session_snapshot()
+            .await
+            .ok_or_else(|| "Not logged in".to_string())?;
+        let epoch = self.cache_epoch.load(Ordering::SeqCst);
+        if let Some(hit) = self
+            .recent_streams
+            .get(track_id, snap.generation, snap.user_id)
+        {
             return Ok(hit);
         }
         let stream = self.get_stream(track_id).await?;
-        self.recent_streams
-            .store(track_id, &stream.url, &stream.format);
+        if self.session_matches(epoch, snap.generation, snap.user_id).await {
+            self.recent_streams.store(
+                track_id,
+                snap.generation,
+                snap.user_id,
+                &stream.url,
+                &stream.format,
+            );
+        }
         Ok((stream.url, stream.format))
     }
 
@@ -724,11 +775,27 @@ impl CatalogueManager {
     }
 
     async fn get_stream(&self, track_id: &str) -> Result<Stream, String> {
+        let snap = self
+            .auth
+            .session_snapshot()
+            .await
+            .ok_or_else(|| "Not logged in".to_string())?;
+        let epoch = self.cache_epoch.load(Ordering::SeqCst);
         let safe_id = urlencoding_simple(track_id);
         let path = format!(
             "/tracks/{safe_id}/playbackinfopostpaywall?audioquality=HI_RES_LOSSLESS&playbackmode=STREAM&assetpresentation=FULL"
         );
         let response = self.authed_get(&path).await?;
+        if !self.session_matches(epoch, snap.generation, snap.user_id).await {
+            return Err("Not logged in".to_string());
+        }
+        let _io = self
+            .manifest_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.cache_epoch.load(Ordering::SeqCst) != epoch {
+            return Err("Not logged in".to_string());
+        }
         Self::materialize_stream(track_id, &response)
     }
 
@@ -956,10 +1023,11 @@ impl CatalogueManager {
     }
 
     pub async fn get_mixes(&self) -> Result<Vec<RecentItem>, String> {
-        let uid = {
-            let tokens = self.auth.tokens.read().await;
-            tokens.user_id
+        let Some(snap) = self.auth.session_snapshot().await else {
+            return Err("Not logged in".to_string());
         };
+        let (auth_gen, uid) = (snap.generation, snap.user_id);
+        let epoch = self.cache_epoch.load(Ordering::SeqCst);
         if uid != 0 {
             if let Some(cached) = self.cached_mixes(uid) {
                 return Ok(cached);
@@ -1062,7 +1130,10 @@ impl CatalogueManager {
             let at = mixes.len().min(1);
             mixes.insert(at, mix);
         }
-        if uid != 0 && !mixes.is_empty() {
+        if uid != 0
+            && !mixes.is_empty()
+            && self.session_matches(epoch, auth_gen, uid).await
+        {
             if let Ok(mut cache) = self.mixes_cache.lock() {
                 *cache = Some(MixesCache {
                     user_id: uid,
@@ -1086,10 +1157,10 @@ impl CatalogueManager {
     /// The signed-in account's own profile. TIDAL's `username` is the account
     /// email for password logins; the bar settings menu shows it above Log out.
     pub async fn get_user_profile(&self) -> Result<serde_json::Value, String> {
-        let uid = {
-            let tokens = self.auth.tokens.read().await;
-            tokens.user_id
+        let Some(snap) = self.auth.session_snapshot().await else {
+            return Err("Not logged in".to_string());
         };
+        let uid = snap.user_id;
         if uid == 0 {
             return Err("Not logged in".to_string());
         }
@@ -1258,10 +1329,11 @@ impl CatalogueManager {
     }
 
     pub async fn toggle_favorite_track(&self, track_id: &str) -> Result<bool, String> {
-        let uid = {
-            let tokens = self.auth.tokens.read().await;
-            tokens.user_id
+        let Some(snap) = self.auth.session_snapshot().await else {
+            return Err("Not logged in".to_string());
         };
+        let (auth_gen, uid) = (snap.generation, snap.user_id);
+        let epoch = self.cache_epoch.load(Ordering::SeqCst);
         if uid == 0 {
             return Err("Not logged in".to_string());
         }
@@ -1272,7 +1344,9 @@ impl CatalogueManager {
             let path = format!("/users/{uid}/favorites/tracks/{safe_id}");
             match self.authed_delete(&path).await? {
                 true => {
-                    self.cache_track_favorite(uid, track_id, false);
+                    if self.session_matches(epoch, auth_gen, uid).await {
+                        self.cache_track_favorite(uid, track_id, false);
+                    }
                     info!("Successfully removed track {track_id} from favorites");
                     Ok(false)
                 }
@@ -1282,13 +1356,20 @@ impl CatalogueManager {
             let path = format!("/users/{uid}/favorites/tracks");
             self.authed_post_form(&path, &[("trackId", track_id)])
                 .await?;
-            self.cache_track_favorite(uid, track_id, true);
+            if self.session_matches(epoch, auth_gen, uid).await {
+                self.cache_track_favorite(uid, track_id, true);
+            }
             info!("Successfully added track {track_id} to favorites");
             Ok(true)
         }
     }
 
     pub fn clear_cache(&self) {
+        let _io = self
+            .manifest_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.cache_epoch.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut cache) = self.favorite_tracks.lock() {
             *cache = None;
         }
@@ -1422,6 +1503,11 @@ impl CatalogueManager {
     }
 
     async fn fetch_favorite_tracks(&self, uid: u64) -> bool {
+        let Some(snap) = self.auth.session_snapshot().await.filter(|s| s.user_id == uid) else {
+            return false;
+        };
+        let auth_gen = snap.generation;
+        let epoch = self.cache_epoch.load(Ordering::SeqCst);
         // A skip burst asks about a run of different tracks at once. Fetch
         // the list once: waiters re-check the cache after the winner stores
         // it instead of each starting another TIDAL request.
@@ -1461,6 +1547,9 @@ impl CatalogueManager {
                 break;
             }
         }
+        if !self.session_matches(epoch, auth_gen, uid).await {
+            return false;
+        }
         if let Ok(mut cache) = self.favorite_tracks.lock() {
             *cache = Some(FavoriteTracks {
                 user_id: uid,
@@ -1493,10 +1582,11 @@ impl CatalogueManager {
     /// `uuid`, the others by `id`. Same one-list-fetch-and-cache shape as
     /// `is_track_favorited`.
     pub async fn is_entity_favorited(&self, kind: &str, id: &str) -> bool {
-        let uid = {
-            let tokens = self.auth.tokens.read().await;
-            tokens.user_id
+        let Some(snap) = self.auth.session_snapshot().await else {
+            return false;
         };
+        let (auth_gen, uid) = (snap.generation, snap.user_id);
+        let epoch = self.cache_epoch.load(Ordering::SeqCst);
         if uid == 0 || id.is_empty() {
             return false;
         }
@@ -1540,6 +1630,9 @@ impl CatalogueManager {
                 break;
             }
         }
+        if !self.session_matches(epoch, auth_gen, uid).await {
+            return false;
+        }
         if let Ok(mut cache) = self.entity_favorites.lock() {
             cache.insert(
                 format!("{uid}:{kind}"),
@@ -1570,10 +1663,11 @@ impl CatalogueManager {
     }
 
     async fn toggle_entity_favorite(&self, kind: &str, id: &str) -> Result<bool, String> {
-        let uid = {
-            let tokens = self.auth.tokens.read().await;
-            tokens.user_id
+        let Some(snap) = self.auth.session_snapshot().await else {
+            return Err("Not logged in".to_string());
         };
+        let (auth_gen, uid) = (snap.generation, snap.user_id);
+        let epoch = self.cache_epoch.load(Ordering::SeqCst);
         if uid == 0 {
             return Err("Not logged in".to_string());
         }
@@ -1596,7 +1690,9 @@ impl CatalogueManager {
                 .await
             {
                 Ok(true) => {
-                    self.cache_entity_favorite(uid, kind, id, false);
+                    if self.session_matches(epoch, auth_gen, uid).await {
+                        self.cache_entity_favorite(uid, kind, id, false);
+                    }
                     info!("Removed {kind} {id} from favorites");
                     Ok(false)
                 }
@@ -1609,7 +1705,9 @@ impl CatalogueManager {
                 &[(field, id)],
             )
             .await?;
-            self.cache_entity_favorite(uid, kind, id, true);
+            if self.session_matches(epoch, auth_gen, uid).await {
+                self.cache_entity_favorite(uid, kind, id, true);
+            }
             info!("Added {kind} {id} to favorites");
             Ok(true)
         }
@@ -1840,10 +1938,10 @@ impl CatalogueManager {
         title: &str,
         description: &str,
     ) -> Result<serde_json::Value, String> {
-        let uid = {
-            let tokens = self.auth.tokens.read().await;
-            tokens.user_id
+        let Some(snap) = self.auth.session_snapshot().await else {
+            return Err("Not logged in".to_string());
         };
+        let uid = snap.user_id;
         if uid == 0 {
             return Err("Not logged in".to_string());
         }
@@ -2797,10 +2895,11 @@ impl CatalogueManager {
     /// an editorial fallback for sparse accounts. Cached per user so reopening
     /// Search stays instant.
     pub async fn get_discover(&self) -> Result<Vec<DiscoverSection>, String> {
-        let uid = {
-            let tokens = self.auth.tokens.read().await;
-            tokens.user_id
+        let Some(snap) = self.auth.session_snapshot().await else {
+            return Ok(Vec::new());
         };
+        let (auth_gen, uid) = (snap.generation, snap.user_id);
+        let epoch = self.cache_epoch.load(Ordering::SeqCst);
         if uid == 0 {
             return Ok(Vec::new());
         }
@@ -2861,7 +2960,7 @@ impl CatalogueManager {
             }
         }
 
-        if !sections.is_empty() {
+        if !sections.is_empty() && self.session_matches(epoch, auth_gen, uid).await {
             if let Ok(mut cache) = self.discover_cache.lock() {
                 *cache = Some(DiscoverCache {
                     user_id: uid,
@@ -2890,10 +2989,11 @@ impl CatalogueManager {
         kind: &str,
         view_all: &[String],
     ) -> Result<DiscoverSection, String> {
-        let uid = {
-            let tokens = self.auth.tokens.read().await;
-            tokens.user_id
+        let Some(snap) = self.auth.session_snapshot().await else {
+            return Err("Not logged in".to_string());
         };
+        let (auth_gen, uid) = (snap.generation, snap.user_id);
+        let epoch = self.cache_epoch.load(Ordering::SeqCst);
         if uid == 0 {
             return Err("Not logged in".to_string());
         }
@@ -2963,24 +3063,26 @@ impl CatalogueManager {
 
         let section = parse_discover_section_payloads(id, &resolved_title, kind, view_all, &payloads);
 
-        if let Ok(mut cache) = self.discover_section_cache.lock() {
-            if cache.len() >= DISCOVER_SECTION_CACHE_LIMIT {
-                let oldest = cache
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.fetched_at)
-                    .map(|(k, _)| k.clone());
-                if let Some(key) = oldest {
-                    cache.remove(&key);
+        if self.session_matches(epoch, auth_gen, uid).await {
+            if let Ok(mut cache) = self.discover_section_cache.lock() {
+                if cache.len() >= DISCOVER_SECTION_CACHE_LIMIT {
+                    let oldest = cache
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.fetched_at)
+                        .map(|(k, _)| k.clone());
+                    if let Some(key) = oldest {
+                        cache.remove(&key);
+                    }
                 }
+                cache.insert(
+                    cache_key,
+                    DiscoverSectionCacheEntry {
+                        user_id: uid,
+                        section: section.clone(),
+                        fetched_at: Instant::now(),
+                    },
+                );
             }
-            cache.insert(
-                cache_key,
-                DiscoverSectionCacheEntry {
-                    user_id: uid,
-                    section: section.clone(),
-                    fetched_at: Instant::now(),
-                },
-            );
         }
 
         Ok(section)
@@ -4638,19 +4740,44 @@ mod tests {
     #[test]
     fn a_recently_stored_stream_is_reused_and_can_be_dropped() {
         let streams = RecentStreams::default();
-        streams.store("track-1", "https://cdn.example/stream.mpd", &Default::default());
-        let hit = streams.get("track-1").expect("the stored stream was not reused");
+        streams.store(
+            "track-1",
+            1,
+            42,
+            "https://cdn.example/stream.mpd",
+            &Default::default(),
+        );
+        let hit = streams
+            .get("track-1", 1, 42)
+            .expect("the stored stream was not reused");
         assert_eq!(hit.0, "https://cdn.example/stream.mpd");
+        // Another account or auth generation must never reuse the signed stream.
+        assert!(streams.get("track-1", 2, 42).is_none());
+        streams.store(
+            "track-1",
+            1,
+            42,
+            "https://cdn.example/stream.mpd",
+            &Default::default(),
+        );
+        assert!(streams.get("track-1", 1, 99).is_none());
         // An unknown track is never served from the cache.
-        assert!(streams.get("track-2").is_none());
+        assert!(streams.get("track-2", 1, 42).is_none());
+        streams.store(
+            "track-1",
+            1,
+            42,
+            "https://cdn.example/stream.mpd",
+            &Default::default(),
+        );
         streams.remove("track-1");
-        assert!(streams.get("track-1").is_none());
+        assert!(streams.get("track-1", 1, 42).is_none());
         // A wake drops everything at once.
-        streams.store("track-3", "https://cdn.example/3.mpd", &Default::default());
-        streams.store("track-4", "https://cdn.example/4.mpd", &Default::default());
+        streams.store("track-3", 1, 42, "https://cdn.example/3.mpd", &Default::default());
+        streams.store("track-4", 1, 42, "https://cdn.example/4.mpd", &Default::default());
         streams.clear();
-        assert!(streams.get("track-3").is_none());
-        assert!(streams.get("track-4").is_none());
+        assert!(streams.get("track-3", 1, 42).is_none());
+        assert!(streams.get("track-4", 1, 42).is_none());
     }
 
     #[test]
@@ -4659,6 +4786,8 @@ mod tests {
         streams.entries.lock().unwrap().insert(
             "track-1".to_string(),
             RecentStream {
+                auth_generation: 1,
+                user_id: 42,
                 url: "https://cdn.example/stream.mpd".to_string(),
                 format: Default::default(),
                 fetched: Instant::now()
@@ -4666,7 +4795,7 @@ mod tests {
                     .expect("a point in time exists before now"),
             },
         );
-        assert!(streams.get("track-1").is_none());
+        assert!(streams.get("track-1", 1, 42).is_none());
         // The stale entry is dropped, not just ignored.
         assert!(streams.entries.lock().unwrap().is_empty());
     }
@@ -4676,10 +4805,12 @@ mod tests {
         let streams = RecentStreams::default();
         streams.store(
             "track-1",
+            1,
+            42,
             "file:///definitely/not/here.mpd",
             &Default::default(),
         );
-        assert!(streams.get("track-1").is_none());
+        assert!(streams.get("track-1", 1, 42).is_none());
     }
 
     #[test]
@@ -4690,6 +4821,8 @@ mod tests {
             entries.insert(
                 format!("old-{i}"),
                 RecentStream {
+                    auth_generation: 1,
+                    user_id: 42,
                     url: format!("https://cdn.example/{i}.mpd"),
                     format: Default::default(),
                     fetched: Instant::now()
@@ -4699,7 +4832,7 @@ mod tests {
             );
         }
         drop(entries);
-        streams.store("new", "https://cdn.example/new.mpd", &Default::default());
+        streams.store("new", 1, 42, "https://cdn.example/new.mpd", &Default::default());
         let entries = streams.entries.lock().unwrap();
         assert_eq!(entries.len(), RECENT_STREAMS);
         assert!(entries.contains_key("new"));

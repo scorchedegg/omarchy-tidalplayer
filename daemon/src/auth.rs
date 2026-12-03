@@ -1035,6 +1035,14 @@ fn chrono_now() -> i64 {
         .as_secs() as i64
 }
 
+fn parse_u64_claim(val: &serde_json::Value, name: &str) -> Option<u64> {
+    match val.get(name) {
+        Some(serde_json::Value::Number(n)) => n.as_u64().filter(|&u| u != 0),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<u64>().ok().filter(|&u| u != 0),
+        _ => None,
+    }
+}
+
 fn extract_jwt_claims(token: &str) -> (u64, String) {
     let mut uid = 0;
     let mut cc = "US".to_string();
@@ -1042,7 +1050,7 @@ fn extract_jwt_claims(token: &str) -> (u64, String) {
     if parts.len() >= 2 {
         let decoded = base64_url_decode(parts[1]);
         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&decoded) {
-            if let Some(u) = val.get("uid").and_then(|v| v.as_u64()) {
+            if let Some(u) = parse_u64_claim(&val, "uid").or_else(|| parse_u64_claim(&val, "sub")) {
                 uid = u;
             }
             if let Some(c) = val.get("cc").and_then(|v| v.as_str()) {

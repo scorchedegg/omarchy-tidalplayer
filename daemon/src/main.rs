@@ -9,16 +9,18 @@ mod mpv;
 mod queue;
 mod rpc;
 mod sleep;
+mod state_store;
 
-use api::{AppState, LocalRecentEntry, PlaybackError, RecentStore};
+use api::{AppState, LocalRecentEntry, PlaybackError, RecentSearchesStore, RecentStore};
 use auth::AuthManager;
-use catalogue::{CatalogueManager, HomeRecentFeed, RecentItem};
+use catalogue::{CatalogueManager, HomeRecentFeed};
 use events::{source_from_context_ref, InProgressPlay, PlaybackAccount, PlaybackReporter};
 use mpv::{
     pipeline_operation_wedged, run_pipeline_op, run_stream_op, same_queue_entry, MpvPlayer,
     PersistedPlayerState, PlaybackState, STREAM_LOAD_TIMEOUT, TRANSPORT_OP_TIMEOUT,
 };
 use queue::{QueueManager, QueueSnapshot, QueuedPlay, TrackItem};
+use state_store::{load_account_state, persist_account_state};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -252,26 +254,6 @@ pub(crate) fn spawn_preload(
     });
 }
 
-fn queue_state_path() -> std::path::PathBuf {
-    AuthManager::state_dir().join("queue.json")
-}
-
-fn load_queue_snapshot(path: &Path) -> Option<QueueSnapshot> {
-    let content = std::fs::read_to_string(path).ok()?;
-    match serde_json::from_str::<QueueSnapshot>(&content) {
-        Ok(snapshot) if !snapshot.tracks.is_empty() => Some(snapshot),
-        Ok(_) => None,
-        Err(e) => {
-            warn!("Ignoring unreadable play queue at {}: {e}", path.display());
-            None
-        }
-    }
-}
-
-fn playback_path() -> std::path::PathBuf {
-    AuthManager::state_dir().join("playback.json")
-}
-
 /// Renames the files written by older builds before anything reads them. The
 /// daemon is the only writer, so a plain rename is enough; an existing new file
 /// wins and the stale legacy copy is removed.
@@ -338,40 +320,6 @@ fn migrate_legacy_state_dir(base: &Path) {
     }
 }
 
-fn load_player_state(path: &Path) -> Option<PersistedPlayerState> {
-    let content = std::fs::read_to_string(path).ok()?;
-    match serde_json::from_str::<PersistedPlayerState>(&content) {
-        Ok(state) => Some(state),
-        Err(e) => {
-            warn!(
-                "Ignoring unreadable player state at {}: {e}",
-                path.display()
-            );
-            None
-        }
-    }
-}
-
-/// Writes the playhead/volume snapshot through a temporary file, like the
-/// queue, so a crash mid-write cannot truncate the next boot's state.
-async fn persist_player_state(path: &Path, state: &PersistedPlayerState) {
-    let json = match serde_json::to_vec(state) {
-        Ok(json) => json,
-        Err(e) => {
-            warn!("Could not serialize the player state: {e}");
-            return;
-        }
-    };
-    let tmp = path.with_extension("json.tmp");
-    if let Err(e) = tokio::fs::write(&tmp, json).await {
-        warn!("Could not write the player state: {e}");
-        return;
-    }
-    if let Err(e) = tokio::fs::rename(&tmp, path).await {
-        warn!("Could not replace the player state file: {e}");
-    }
-}
-
 /// The full playback snapshot: the player's playhead when it has one, the
 /// queue's selected track when the player is stopped, and the session's
 /// shuffle/repeat settings. `playback.json` is the source of truth for all of
@@ -398,26 +346,6 @@ async fn current_player_state_with_cast(
 #[cfg(test)]
 async fn current_player_state(player: &MpvPlayer, queue: &QueueManager) -> PersistedPlayerState {
     current_player_state_with_cast(player, queue, None).await
-}
-
-/// Writes the queue through a temporary file so a crash mid-write cannot
-/// truncate the snapshot being used on the next boot.
-async fn persist_queue_state(path: &Path, state: &QueueSnapshot) {
-    let json = match serde_json::to_vec(state) {
-        Ok(json) => json,
-        Err(e) => {
-            warn!("Could not serialize the play queue: {e}");
-            return;
-        }
-    };
-    let tmp = path.with_extension("json.tmp");
-    if let Err(e) = tokio::fs::write(&tmp, json).await {
-        warn!("Could not write the play queue: {e}");
-        return;
-    }
-    if let Err(e) = tokio::fs::rename(&tmp, path).await {
-        warn!("Could not replace the play queue file: {e}");
-    }
 }
 
 fn cli_exit(result: Result<(), Box<dyn std::error::Error>>) -> Result<(), Box<dyn std::error::Error>> {
@@ -498,6 +426,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let playback_error = Arc::new(RwLock::new(None::<PlaybackError>));
     let catalogue = Arc::new(CatalogueManager::new(auth.clone()));
     let playback_command_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let state_io_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let state_dir = AuthManager::state_dir();
+    let startup_user_id = auth
+        .session_snapshot()
+        .await
+        .map(|s| s.user_id)
+        .unwrap_or(0);
 
     // Casting owns a LAN listener and one session at a time. It starts before
     // MPRIS because MPRIS dispatches transport calls through it.
@@ -524,17 +459,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Restore the static queue and the playback state the previous process (or
-    // the last boot) left behind. `playback.json` names the selected track,
-    // so the queue only contributes the list; the selection comes back parked
-    // with its playhead, and nothing starts on its own. A Play fetches a fresh
-    // stream URL because the persisted one died with the old process.
-    let queue_path = queue_state_path();
-    let playback_file = playback_path();
-    let saved_player_state = load_player_state(&playback_file);
+    // the last boot) left behind, strictly checking that each persisted file
+    // belongs to the currently authenticated TIDAL account.
+    let saved_player_state: Option<PersistedPlayerState> =
+        load_account_state(&state_dir, "playback.json", startup_user_id);
     if let Some(saved) = &saved_player_state {
         player.set_volume(saved.volume);
     }
-    let snapshot = load_queue_snapshot(&queue_path);
+    let snapshot: Option<QueueSnapshot> =
+        load_account_state::<QueueSnapshot>(&state_dir, "queue.json", startup_user_id)
+            .filter(|s| !s.tracks.is_empty());
     let (shuffle, repeat_mode) = saved_player_state
         .as_ref()
         .map(|state| (state.shuffle, state.repeat_mode.as_str()))
@@ -546,7 +480,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         info!(
             "Restored {} queued tracks from {}",
             snapshot.tracks.len(),
-            queue_path.display()
+            state_dir.join("queue.json").display()
         );
     }
 
@@ -583,38 +517,65 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // `queue.json` is the static list: it is written only when the list or its
-    // order changes, never when the selection moves. An in-place client
-    // restart (which starts the new image immediately) therefore loses at most
-    // the last second of queue changes.
+    // order changes, serialized against logout via `state_io_lock` and bound to
+    // the active account.
     let persist_queue = queue.clone();
-    let persist_path = queue_path.clone();
+    let persist_queue_auth = auth.clone();
+    let persist_queue_io_lock = state_io_lock.clone();
+    let persist_queue_dir = state_dir.clone();
     let queue_persist_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
+            let Some(snap) = persist_queue_auth
+                .session_snapshot()
+                .await
+                .filter(|s| s.user_id != 0)
+            else {
+                let _ = persist_queue.take_dirty();
+                continue;
+            };
             if persist_queue.take_dirty() {
                 let snapshot = persist_queue.snapshot().await;
-                persist_queue_state(&persist_path, &snapshot).await;
+                persist_account_state(
+                    &persist_queue_auth,
+                    &persist_queue_io_lock,
+                    &persist_queue_dir,
+                    "queue.json",
+                    snap.generation,
+                    snap.user_id,
+                    &snapshot,
+                )
+                .await;
             }
         }
     });
 
     // The playhead, selection, volume and session settings live in their own
-    // file: the queue is large and static, while the playhead moves
-    // continuously. While playing this writes every two seconds (a crash loses
-    // at most that much); pause, seek, stop, volume, track, repeat and shuffle
-    // changes mark the state dirty so they land on the next tick.
+    // account-bound file, serialized with logout via `state_io_lock`.
     let persist_player = player.clone();
     let persist_state_queue = queue.clone();
     let persist_cast = cast.clone();
-    let persist_playback_path = playback_file.clone();
+    let persist_playback_auth = auth.clone();
+    let persist_playback_io_lock = state_io_lock.clone();
+    let persist_playback_dir = state_dir.clone();
     let playback_persist_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(2));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut last_written: Option<PersistedPlayerState> = None;
+        let mut last_written: Option<(u64, u64, PersistedPlayerState)> = None;
         loop {
             ticker.tick().await;
+            let Some(snap) = persist_playback_auth
+                .session_snapshot()
+                .await
+                .filter(|s| s.user_id != 0)
+            else {
+                let _ = persist_player.take_persist_dirty();
+                let _ = persist_state_queue.take_settings_dirty();
+                last_written = None;
+                continue;
+            };
             let cast_playing = persist_cast
                 .snapshot()
                 .is_some_and(|snap| snap.state == PlaybackState::Playing);
@@ -630,34 +591,34 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Some(&persist_cast),
             )
             .await;
-            if last_written.as_ref() == Some(&state) {
+            if last_written
+                .as_ref()
+                .is_some_and(|(g, u, s)| *g == snap.generation && *u == snap.user_id && *s == state)
+            {
                 continue;
             }
-            persist_player_state(&persist_playback_path, &state).await;
-            last_written = Some(state);
+            if persist_account_state(
+                &persist_playback_auth,
+                &persist_playback_io_lock,
+                &persist_playback_dir,
+                "playback.json",
+                snap.generation,
+                snap.user_id,
+                &state,
+            )
+            .await
+            {
+                last_written = Some((snap.generation, snap.user_id, state));
+            }
         }
     });
 
-    let recent_contexts_path = AuthManager::state_dir().join("recent_contexts.json");
-    let local_recent = std::fs::read_to_string(&recent_contexts_path)
-        .ok()
-        .and_then(|content| serde_json::from_str::<Vec<LocalRecentEntry>>(&content).ok())
-        .unwrap_or_default();
-    let recent_remote_path = AuthManager::state_dir().join("recent_remote.json");
-    let remote_recent = std::fs::read_to_string(&recent_remote_path)
-        .ok()
-        .and_then(|content| {
-            serde_json::from_str::<HomeRecentFeed>(&content).ok().or_else(|| {
-                serde_json::from_str::<Vec<RecentItem>>(&content)
-                    .ok()
-                    .map(|recent| HomeRecentFeed {
-                        shortcuts: Vec::new(),
-                        recent,
-                    })
-            })
-        })
-        .unwrap_or_default();
+    let local_recent: Vec<LocalRecentEntry> =
+        load_account_state(&state_dir, "recent_contexts.json", startup_user_id).unwrap_or_default();
+    let remote_recent: HomeRecentFeed =
+        load_account_state(&state_dir, "recent_remote.json", startup_user_id).unwrap_or_default();
     let recent_store = Arc::new(RwLock::new(RecentStore::from_persisted(
+        startup_user_id,
         local_recent,
         remote_recent,
     )));
@@ -795,18 +756,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
     };
 
-    // Load recent searches
-    let searches_path = AuthManager::state_dir().join("recent_searches.json");
-    let mut initial_searches = Vec::new();
-    if searches_path.exists() {
-        if let Ok(content) = std::fs::read_to_string(&searches_path) {
-            if let Ok(mut list) = serde_json::from_str::<Vec<String>>(&content) {
-                list.truncate(6);
-                initial_searches = list;
-            }
-        }
-    }
-    let recent_searches = Arc::new(RwLock::new(initial_searches));
+    // Load account-bound recent searches
+    let initial_searches: Vec<String> =
+        load_account_state(&state_dir, "recent_searches.json", startup_user_id).unwrap_or_default();
+    let recent_searches = Arc::new(RwLock::new(RecentSearchesStore::from_persisted(
+        startup_user_id,
+        initial_searches,
+    )));
 
     // Start MPRIS Server
     let _mpris_conn = match mpris::start_mpris_server(
@@ -1246,6 +1202,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         active_play: active_play.clone(),
         recent_searches: recent_searches.clone(),
         recent: recent_store.clone(),
+        state_io_lock: state_io_lock.clone(),
         playback_command_lock,
         play_trigger_tx: play_tx.clone(),
         now_playing: now_playing.clone(),
@@ -1296,12 +1253,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Flush both files once more on the way out so a stop/restart immediately
-    // after a change (including while casting) is not lost.
-    let final_queue = queue.snapshot().await;
-    persist_queue_state(&queue_path, &final_queue).await;
-    let final_player = current_player_state_with_cast(&player, &queue, Some(&cast)).await;
-    persist_player_state(&playback_file, &final_player).await;
+    // Flush both files once more on the way out only when a user session is
+    // still active, bound to that account and serialized via `state_io_lock`.
+    if let Some(snap) = auth.session_snapshot().await.filter(|s| s.user_id != 0) {
+        let final_queue = queue.snapshot().await;
+        persist_account_state(
+            &auth,
+            &state_io_lock,
+            &state_dir,
+            "queue.json",
+            snap.generation,
+            snap.user_id,
+            &final_queue,
+        )
+        .await;
+        let final_player = current_player_state_with_cast(&player, &queue, Some(&cast)).await;
+        persist_account_state(
+            &auth,
+            &state_io_lock,
+            &state_dir,
+            "playback.json",
+            snap.generation,
+            snap.user_id,
+            &final_player,
+        )
+        .await;
+    }
 
     // The final playback.json flush above already carries the playhead for a
     // manual restart; the player process is disposable state.
