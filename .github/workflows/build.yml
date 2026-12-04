@@ -66,6 +66,8 @@ jobs:
           /usr/lib/qt6/bin/qsb --version
 
       - name: Compile fragment shaders from GLSL source
+        env:
+          QT_HASH_SEED: "0"
         run: |
           mkdir -p dist/assets/shaders
           QSB=/usr/lib/qt6/bin/qsb OUT_DIR=dist/assets/shaders scripts/build-shaders.sh

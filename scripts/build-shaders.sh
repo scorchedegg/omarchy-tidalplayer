@@ -11,6 +11,10 @@ if [[ ! -x "$QSB" ]]; then
   exit 1
 fi
 
+# Pin Qt's QHash seed so Qt 6.4's QShader serializer emits deterministic
+# byte-for-byte .qsb output across runs.
+export QT_HASH_SEED="${QT_HASH_SEED:-0}"
+
 mkdir -p "$OUT_DIR"
 for src in "$ROOT"/assets/shaders/*.frag; do
   out="${OUT_DIR}/$(basename "$src").qsb"
