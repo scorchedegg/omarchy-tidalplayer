@@ -88,10 +88,11 @@ omarchy-tidalplayer help                  # list all CLI commands
 
 ## Building from Source
 
-Prebuilt `x86_64` and `aarch64` binaries ship in `bin/` (verified against CI builds in `SHA256SUMS`), so no Rust toolchain is required to install. To rebuild for your architecture or run the test suite yourself (requires Rust/`cargo`):
+Prebuilt `x86_64` and `aarch64` binaries ship in `bin/` and compiled Qt 6 cover shaders (`assets/shaders/*.frag.qsb`) ship alongside their GLSL sources (all verified byte-for-byte against CI builds in `SHA256SUMS`), so no Rust or Qt shader toolchain is required to install. To rebuild locally or run the test suite yourself:
 
 ```bash
 ./scripts/build-daemon.sh
+./scripts/build-shaders.sh
 node --test tests/js.test.mjs
 (cd daemon && dbus-run-session -- cargo test --locked)
 ```

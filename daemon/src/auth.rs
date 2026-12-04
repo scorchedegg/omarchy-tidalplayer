@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
+use std::any::Any;
+use std::future::Future;
 use std::io::Read;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -81,6 +84,70 @@ pub struct UserInfo {
     pub user_id: Option<u64>,
     #[serde(rename = "countryCode")]
     pub country_code: Option<String>,
+}
+
+/// Hooks that serialize a direct PKCE sign-in transition with playback,
+/// logout, and state persistence so the new session is never published while
+/// the previous account's queue, player, cast, or cache state is still live.
+#[derive(Clone)]
+pub struct PkceLoginHooks {
+    /// Acquires the caller's outer transition lock (e.g.
+    /// `AppState::playback_command_lock`) using the same lock order as
+    /// `auth_logout`: `playback_command_lock` -> `session_io_lock` ->
+    /// `tokens` -> `state_io_lock`.
+    pub lock_transition: Arc<
+        dyn Fn() -> Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send>> + Send + Sync,
+    >,
+    /// Runs after the pending PKCE exchange is claimed and BEFORE the new
+    /// session tokens are written into `AuthManager::tokens` or `session.json`,
+    /// receiving `(previous_user_id, new_user_id)`.
+    pub before_publish:
+        Arc<dyn Fn(u64, u64) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>,
+    /// Runs immediately AFTER `tokens.generation` is bumped and the new
+    /// session is saved (still holding the outer transition lock), receiving
+    /// `(previous_user_id, new_user_id)`.
+    pub after_publish:
+        Arc<dyn Fn(u64, u64) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedPkceSession {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub user_id: u64,
+    pub country_code: String,
+    pub expires_at: i64,
+}
+
+impl ParsedPkceSession {
+    fn from_token_response(token_res: TokenResponse) -> Self {
+        let mut user_id = token_res
+            .user
+            .as_ref()
+            .and_then(|usr| usr.user_id)
+            .unwrap_or(0);
+        let mut country_code = token_res
+            .user
+            .as_ref()
+            .and_then(|usr| usr.country_code.clone())
+            .unwrap_or_default();
+        if user_id == 0 || country_code.is_empty() {
+            let (jwt_uid, jwt_cc) = extract_jwt_claims(&token_res.access_token);
+            if user_id == 0 {
+                user_id = jwt_uid;
+            }
+            if country_code.is_empty() {
+                country_code = jwt_cc;
+            }
+        }
+        Self {
+            access_token: token_res.access_token,
+            refresh_token: token_res.refresh_token.unwrap_or_default(),
+            user_id,
+            country_code,
+            expires_at: chrono_now() + token_res.expires_in,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -282,13 +349,46 @@ impl AuthManager {
         };
     }
 
+    #[cfg(test)]
+    pub(crate) async fn commit_pkce_for_test(
+        &self,
+        session_file: PathBuf,
+        parsed: ParsedPkceSession,
+        hooks: &PkceLoginHooks,
+    ) -> bool {
+        let id = self.pkce_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut pending = self.pending_pkce.lock().await;
+            *pending = Some(PendingPkce {
+                id,
+                url: String::new(),
+                code_verifier: String::new(),
+                client_unique_key: String::new(),
+                expires_at: Instant::now() + PKCE_TTL,
+                clipboard_watching: false,
+                exchanging: true,
+                last_error: None,
+            });
+        }
+        commit_pkce_session(
+            &self.tokens,
+            &self.pending_pkce,
+            &self.session_io_lock,
+            session_file,
+            id,
+            parsed,
+            hooks,
+        )
+        .await
+    }
+
     /// Starts a PKCE authorization flow for TIDAL's Hi-Res DASH client and
     /// spawns a background `wl-paste` watcher so pressing Ctrl+L then Ctrl+C
     /// on TIDAL's redirect page completes sign-in automatically even if the
     /// panel has closed.
     pub async fn start_pkce_auth(
         &self,
-        on_complete: Arc<dyn Fn() + Send + Sync>,
+        hooks: PkceLoginHooks,
     ) -> Result<PkceStartResponse, String> {
         let verifier_bytes: [u8; 32] = random_bytes()?;
         let code_verifier = base64_url_encode(&verifier_bytes);
@@ -380,11 +480,11 @@ impl AuthManager {
                         &code,
                         &code_verifier,
                         &client_unique_key,
+                        &hooks,
                     )
                     .await
                     {
                         Ok(true) => {
-                            on_complete();
                             notify_signed_in();
                             break;
                         }
@@ -410,7 +510,11 @@ impl AuthManager {
     }
 
     /// Manually completes a pending PKCE login with a pasted redirect URL.
-    pub async fn complete_pkce_auth(&self, redirect_url: &str) -> Result<bool, String> {
+    pub async fn complete_pkce_auth(
+        &self,
+        redirect_url: &str,
+        hooks: PkceLoginHooks,
+    ) -> Result<bool, String> {
         let code = extract_pkce_code(redirect_url).ok_or_else(|| {
             "Paste the full URL from TIDAL's \"Page not found\" screen (starts with https://tidal.com/android/login/auth?code=…)"
                 .to_string()
@@ -443,6 +547,7 @@ impl AuthManager {
             &code,
             &code_verifier,
             &client_unique_key,
+            &hooks,
         )
         .await;
         if let Err(ref error) = result {
@@ -685,6 +790,7 @@ async fn exchange_pkce_code(
     code: &str,
     code_verifier: &str,
     client_unique_key: &str,
+    hooks: &PkceLoginHooks,
 ) -> Result<bool, String> {
     let params = [
         ("code", code),
@@ -722,58 +828,80 @@ async fn exchange_pkce_code(
         .await
         .map_err(|e| format!("Failed to parse TIDAL token response: {e}"))?;
 
-    // Hold session_io_lock across pending_pkce check, token/generation update
-    // and disk save so logout() cannot interleave with sign-in.
-    let _io_guard = session_io_lock.lock().await;
-
-    // Check that this pending login wasn't already completed or cancelled while
-    // the HTTP exchange was in flight.
-    {
-        let mut guard = pending_pkce.lock().await;
-        if guard.as_ref().is_none_or(|p| p.id != expected_id) {
-            return Ok(false);
-        }
-        *guard = None;
-    }
-
-    let json = {
-        let mut guard = tokens.write().await;
-        guard.generation = guard.generation.wrapping_add(1);
-        guard.access_token = token_res.access_token.clone();
-        guard.client_id = PKCE_CLIENT_ID.to_string();
-        guard.refresh_token = token_res.refresh_token.unwrap_or_default();
-        guard.user_id = 0;
-        guard.country_code.clear();
-        if let Some(usr) = token_res.user {
-            if let Some(uid) = usr.user_id {
-                guard.user_id = uid;
-            }
-            if let Some(cc) = usr.country_code {
-                guard.country_code = cc;
-            }
-        }
-        if guard.user_id == 0 || guard.country_code.is_empty() {
-            let (uid, cc) = extract_jwt_claims(&token_res.access_token);
-            if guard.user_id == 0 {
-                guard.user_id = uid;
-            }
-            if guard.country_code.is_empty() {
-                guard.country_code = cc;
-            }
-        }
-        guard.expires_at = chrono_now() + token_res.expires_in;
-        serde_json::to_string_pretty(&*guard).ok()
-    };
-
-    if let Some(json) = json {
-        save_session_json(json).await;
-    }
-    info!("Completed TIDAL PKCE sign-in");
-    Ok(true)
+    let parsed = ParsedPkceSession::from_token_response(token_res);
+    Ok(commit_pkce_session(
+        tokens,
+        pending_pkce,
+        session_io_lock,
+        AuthManager::session_file(),
+        expected_id,
+        parsed,
+        hooks,
+    )
+    .await)
 }
 
-async fn save_session_json(json: String) {
-    save_session_json_to(AuthManager::session_file(), json).await;
+async fn commit_pkce_session(
+    tokens: &Arc<RwLock<SessionTokens>>,
+    pending_pkce: &Arc<tokio::sync::Mutex<Option<PendingPkce>>>,
+    session_io_lock: &Arc<tokio::sync::Mutex<()>>,
+    session_file: PathBuf,
+    expected_id: u64,
+    parsed: ParsedPkceSession,
+    hooks: &PkceLoginHooks,
+) -> bool {
+    // Acquire the outer transition lock (playback_command_lock) first so login
+    // publication uses the exact same outer-to-inner lock order as auth_logout
+    // and never interleaves with playback commands or logout.
+    let _transition_guard = (hooks.lock_transition)().await;
+
+    let previous_uid = {
+        // Hold session_io_lock across pending_pkce validation, pre-publish
+        // state teardown, token/generation update, and disk save so logout() or
+        // token refresh cannot interleave with sign-in.
+        let _io_guard = session_io_lock.lock().await;
+
+        // Check that this pending login wasn't already completed or cancelled
+        // while the HTTP exchange was in flight.
+        {
+            let mut guard = pending_pkce.lock().await;
+            if guard.as_ref().is_none_or(|p| p.id != expected_id) {
+                return false;
+            }
+            *guard = None;
+        }
+
+        let previous_uid = tokens.read().await.user_id;
+
+        // Clear the outgoing account's queue, player, cast, and in-memory
+        // caches BEFORE publishing the incoming session into `tokens`.
+        (hooks.before_publish)(previous_uid, parsed.user_id).await;
+
+        let json = {
+            let mut guard = tokens.write().await;
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.access_token = parsed.access_token;
+            guard.client_id = PKCE_CLIENT_ID.to_string();
+            guard.refresh_token = parsed.refresh_token;
+            guard.user_id = parsed.user_id;
+            guard.country_code = parsed.country_code;
+            guard.expires_at = parsed.expires_at;
+            serde_json::to_string_pretty(&*guard).ok()
+        };
+
+        if let Some(json) = json {
+            save_session_json_to(session_file, json).await;
+        }
+        previous_uid
+    };
+
+    // Now that `tokens.generation` has advanced and the new session is active,
+    // prune foreign on-disk state files under `state_io_lock` while still
+    // holding the outer transition lock.
+    (hooks.after_publish)(previous_uid, parsed.user_id).await;
+
+    info!("Completed TIDAL PKCE sign-in");
+    true
 }
 
 async fn save_session_json_to(file: PathBuf, json: String) {

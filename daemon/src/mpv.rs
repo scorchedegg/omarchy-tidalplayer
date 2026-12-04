@@ -175,6 +175,10 @@ struct Shared {
     // status snapshot would pair the new track with the old stream's badge.
     format_track: parking_lot::RwLock<Option<String>>,
     volume: parking_lot::RwLock<f64>,
+    // The TIDAL user id that owns the currently loaded/parked stream state, or
+    // `0` when cleared/logged out. Used to refuse exposing or persisting one
+    // account's player state under another account.
+    owner_user_id: AtomicU64,
     // The track whose stream is loaded. A playhead only belongs to that track;
     // it is also the persisted source of truth for the selection.
     position_track: parking_lot::RwLock<Option<TrackItem>>,
@@ -502,6 +506,7 @@ impl MpvPlayer {
             format_info: parking_lot::RwLock::new(FormatInfo::default()),
             format_track: parking_lot::RwLock::new(None),
             volume: parking_lot::RwLock::new(1.0),
+            owner_user_id: AtomicU64::new(0),
             position_track: parking_lot::RwLock::new(None),
             preloaded: parking_lot::RwLock::new(None),
             pending_seek: parking_lot::RwLock::new(None),
@@ -1157,9 +1162,10 @@ impl MpvPlayer {
     }
 
     /// Stops playback and drops the loaded track, URI, and format metadata so
-    /// signing out leaves no trace of the previous session in the player or
-    /// MPRIS/bar state.
+    /// signing out or switching accounts leaves no trace of the previous
+    /// session in the player or MPRIS/bar state.
     pub fn reset_for_logout(&self) {
+        self.shared.owner_user_id.store(0, Ordering::SeqCst);
         let _ = self.stop();
         *self.shared.current_uri.write() = None;
         *self.shared.format_info.write() = FormatInfo::default();
@@ -1167,7 +1173,15 @@ impl MpvPlayer {
         *self.shared.position_track.write() = None;
         self.shared.stream_stale.store(false, Ordering::SeqCst);
         self.shared.stall_reported.store(false, Ordering::SeqCst);
-        self.shared.mark_persist_dirty();
+        self.shared.persist_dirty.store(false, Ordering::SeqCst);
+    }
+
+    pub fn owner_user_id(&self) -> u64 {
+        self.shared.owner_user_id.load(Ordering::SeqCst)
+    }
+
+    pub fn set_owner_user_id(&self, user_id: u64) {
+        self.shared.owner_user_id.store(user_id, Ordering::SeqCst);
     }
 
     /// Stops playback without registering a user pause. The loaded URI and
@@ -1577,6 +1591,31 @@ impl MpvPlayer {
             volume,
             ..Default::default()
         }
+    }
+
+    /// Account-bound persisted player snapshot. Returns `None` if `user_id == 0`
+    /// or if the loaded/parked stream belongs to a different account (or the
+    /// owner changes concurrently while reading). When unowned (`owner == 0`),
+    /// returns only the local volume with no track/playhead.
+    pub fn persisted_state_for(&self, user_id: u64) -> Option<PersistedPlayerState> {
+        if user_id == 0 {
+            return None;
+        }
+        let owner = self.owner_user_id();
+        if owner == 0 {
+            return Some(PersistedPlayerState {
+                volume: self.get_volume(),
+                ..Default::default()
+            });
+        }
+        if owner != user_id {
+            return None;
+        }
+        let state = self.persisted_state();
+        if self.owner_user_id() != user_id {
+            return None;
+        }
+        Some(state)
     }
 
     pub fn take_persist_dirty(&self) -> bool {

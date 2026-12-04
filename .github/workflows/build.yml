@@ -40,20 +40,47 @@ jobs:
           ROOT="${GITHUB_WORKSPACE}"
           RUSTFLAGS="--remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${ROOT}=/src -C metadata=omarchy-tidalplayer ${{ matrix.target_cpu_flag }}" \
             cargo build --release --locked --manifest-path daemon/Cargo.toml
-          mkdir -p dist
-          install -Dm755 daemon/target/release/omarchy-tidalplayer "dist/${{ matrix.artifact }}"
-          sha256sum "dist/${{ matrix.artifact }}"
+          mkdir -p dist/bin
+          install -Dm755 daemon/target/release/omarchy-tidalplayer "dist/bin/${{ matrix.artifact }}"
+          sha256sum "dist/bin/${{ matrix.artifact }}"
 
       - name: Upload ${{ matrix.arch }} binary artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}
+          path: dist/bin/${{ matrix.artifact }}
+          if-no-files-found: error
+          retention-days: 90
+
+  build-shaders:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Qt 6 Shader Baker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qt6-shader-baker
+          dpkg-query -W -f='${Package} ${Version}\n' qt6-shader-baker
+          /usr/lib/qt6/bin/qsb --version
+
+      - name: Compile fragment shaders from GLSL source
+        run: |
+          mkdir -p dist/assets/shaders
+          QSB=/usr/lib/qt6/bin/qsb OUT_DIR=dist/assets/shaders scripts/build-shaders.sh
+          sha256sum dist/assets/shaders/*.frag.qsb
+
+      - name: Upload compiled shader artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: omarchy-tidalplayer-shaders
+          path: dist/assets/shaders/*.frag.qsb
           if-no-files-found: error
           retention-days: 90
 
   verify:
-    needs: build
+    needs: [build, build-shaders]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -63,11 +90,23 @@ jobs:
       - name: Checkout exact commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Download built binaries
+      - name: Download x86_64 daemon binary
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          path: dist
-          merge-multiple: true
+          name: omarchy-tidalplayer-x86_64
+          path: dist/bin
+
+      - name: Download aarch64 daemon binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: omarchy-tidalplayer-aarch64
+          path: dist/bin
+
+      - name: Download compiled shaders
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: omarchy-tidalplayer-shaders
+          path: dist/assets/shaders
 
       - name: Run manifest, QML, and JS checks
         run: |
@@ -77,30 +116,48 @@ jobs:
           python3 tests/check-js-imports.py .
           node --test tests/js.test.mjs
           sh -n bin/omarchy-tidalplayer
-          bash -n scripts/build-daemon.sh scripts/uninstall.sh
+          bash -n scripts/build-daemon.sh scripts/build-shaders.sh scripts/uninstall.sh
 
       - name: Generate SHA256SUMS
         run: |
-          chmod 755 dist/omarchy-tidalplayer-x86_64 dist/omarchy-tidalplayer-aarch64
-          (cd dist && sha256sum omarchy-tidalplayer-x86_64 omarchy-tidalplayer-aarch64 > SHA256SUMS)
+          chmod 755 dist/bin/omarchy-tidalplayer-x86_64 dist/bin/omarchy-tidalplayer-aarch64
+          (
+            cd dist
+            sha256sum \
+              bin/omarchy-tidalplayer-x86_64 \
+              bin/omarchy-tidalplayer-aarch64 \
+              assets/shaders/bars.frag.qsb \
+              assets/shaders/echo.frag.qsb \
+              assets/shaders/halo.frag.qsb \
+              assets/shaders/liquid.frag.qsb \
+              assets/shaders/tilt.frag.qsb \
+              assets/shaders/vinyl.frag.qsb > SHA256SUMS
+          )
           echo "CI built SHA256SUMS:"
           cat dist/SHA256SUMS
 
-      - name: Verify committed binaries match CI builds and SHA256SUMS
+      - name: Verify committed binaries and shaders match CI builds and SHA256SUMS
         if: hashFiles('SHA256SUMS') != ''
         run: |
           diff -u SHA256SUMS dist/SHA256SUMS
-          cmp bin/omarchy-tidalplayer-x86_64 dist/omarchy-tidalplayer-x86_64
-          cmp bin/omarchy-tidalplayer-aarch64 dist/omarchy-tidalplayer-aarch64
-          echo "Exact byte-for-byte match verified for x86_64 and aarch64."
+          sha256sum -c SHA256SUMS
+          cmp bin/omarchy-tidalplayer-x86_64 dist/bin/omarchy-tidalplayer-x86_64
+          cmp bin/omarchy-tidalplayer-aarch64 dist/bin/omarchy-tidalplayer-aarch64
+          for src in assets/shaders/*.frag; do
+            name="$(basename "$src").qsb"
+            cmp "assets/shaders/${name}" "dist/assets/shaders/${name}"
+          done
+          test "$(find assets/shaders -maxdepth 1 -name '*.qsb' | wc -l)" -eq "$(find assets/shaders -maxdepth 1 -name '*.frag' | wc -l)"
+          echo "Exact byte-for-byte match verified for x86_64, aarch64, and all 6 compiled shaders."
 
       - name: Upload combined release bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: omarchy-tidalplayer-binaries
           path: |
-            dist/omarchy-tidalplayer-x86_64
-            dist/omarchy-tidalplayer-aarch64
+            dist/bin/omarchy-tidalplayer-x86_64
+            dist/bin/omarchy-tidalplayer-aarch64
+            dist/assets/shaders/*.frag.qsb
             dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 90
@@ -108,4 +165,6 @@ jobs:
       - name: Generate build provenance attestations
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
-          subject-path: "dist/omarchy-tidalplayer-*"
+          subject-path: |
+            dist/bin/omarchy-tidalplayer-*
+            dist/assets/shaders/*.frag.qsb

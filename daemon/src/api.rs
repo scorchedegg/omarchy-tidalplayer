@@ -1,4 +1,4 @@
-use crate::auth::AuthManager;
+use crate::auth::{AuthManager, PkceLoginHooks};
 use crate::cast::CastManager;
 use crate::catalogue::{CatalogueManager, HomeRecentFeed, PlaylistItem, RecentItem, TrackPage};
 use crate::events::{InProgressPlay, PlaybackReporter};
@@ -668,122 +668,168 @@ fn decode<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
 /// favourites cache is primed in the background so `status` never blocks on
 /// TIDAL while offline.
 pub async fn status_json(state: &AppState, include_position: bool) -> Value {
-    let mut track = state.queue.get_current_track().await;
-    if let Some(current) = track.as_mut() {
-        state.catalogue.enrich_video_url(current);
-    }
-    let mut position = state.player.get_position();
-    let mut duration = if let Some(ref t) = track {
-        if t.duration > 0.0 {
-            t.duration
-        } else {
-            state.player.get_duration()
-        }
-    } else {
-        state.player.get_duration()
-    };
-    let mut format = track
-        .as_ref()
-        .and_then(|t| state.player.format_for(&t.id));
-    let mut volume = state.player.get_volume();
-    let mut playback_state = state.player.get_state();
-    // While a cast session is active it owns the transport: the local pipeline
-    // is stopped, so its state would be a lie.
-    let cast = state.cast.snapshot();
-    if let Some(cast) = cast.as_ref() {
-        // The local pipeline is stopped while casting, so its playhead is 0.
-        position = cast.position;
-        if cast.duration > 0.0 {
-            duration = cast.duration;
-        }
-        // The queue moves before the receiver has the new manifest. Until the
-        // session's loaded track matches, its format describes the old one.
-        format = if track
-            .as_ref()
-            .is_some_and(|current| cast.track_id == current.id)
-        {
-            Some(cast.format.clone())
+    for attempt in 0..2 {
+        // Read the auth snapshot FIRST under one lock so we only expose queue,
+        // player, and cast state owned by this exact account, and retry once if
+        // the session generation advances while sampling.
+        let (auth_gen, logged_in, user_id, country_code) = {
+            let tokens = state.auth.tokens.read().await;
+            (
+                tokens.generation,
+                !tokens.access_token.is_empty(),
+                tokens.user_id,
+                tokens.country_code.clone(),
+            )
+        };
+        let active_uid = if logged_in { user_id } else { 0 };
+
+        let mut track = if active_uid != 0 {
+            state.queue.get_current_track_for(active_uid).await
         } else {
             None
         };
-        volume = cast.volume;
-        playback_state = cast.state;
-    }
-    let cast_json = match cast.as_ref() {
-        Some(cast) => json!({
-            "active": true,
-            "device_id": cast.device_id,
-            "device_name": cast.device_name,
-            // What the device can output (`tv`, `speaker`, `speaker_group`,
-            // `unknown`). The header's Cast button wears the active device's
-            // class, so the session carries it beside the name.
-            "kind": cast.kind,
-            "stream_blocked": cast.stream_blocked,
-            // The playhead is frozen until the receiver confirms that its
-            // clock is running: the UI must not run ahead of the audio while
-            // a LOAD, SEEK or resume is in flight.
-            "pending": cast.pending,
-            // The track the receiver has actually loaded. The queue can move
-            // first; this is what lets a client tell whether the playhead it
-            // is about to apply belongs to the track on screen.
-            "track_id": cast.track_id,
-        }),
-        None => json!({ "active": false }),
-    };
-    let (shuffle, repeat_mode) = state.queue.playback_settings().await;
-    // Copy out the token fields under one lock instead of holding the read
-    // guard across the favorite lookup below.
-    let (logged_in, user_id, country_code) = {
-        let tokens = state.auth.tokens.read().await;
-        (
-            !tokens.access_token.is_empty(),
-            tokens.user_id,
-            tokens.country_code.clone(),
-        )
-    };
-
-    let favorite = if let Some(ref t) = track {
-        match state.catalogue.favorite_cached(&t.id).await {
-            Some(fav) => Some(fav),
-            None => {
-                state.catalogue.prime_favorites();
-                None
+        if let Some(current) = track.as_mut() {
+            state.catalogue.enrich_video_url(current);
+        }
+        let player_owned = active_uid != 0 && state.player.owner_user_id() == active_uid;
+        let mut position = if player_owned {
+            state.player.get_position()
+        } else {
+            0.0
+        };
+        let mut duration = if let Some(ref t) = track {
+            if t.duration > 0.0 {
+                t.duration
+            } else if player_owned {
+                state.player.get_duration()
+            } else {
+                0.0
             }
+        } else if player_owned {
+            state.player.get_duration()
+        } else {
+            0.0
+        };
+        let mut format = if player_owned {
+            track
+                .as_ref()
+                .and_then(|t| state.player.format_for(&t.id))
+        } else {
+            None
+        };
+        let mut volume = state.player.get_volume();
+        let mut playback_state = if player_owned {
+            state.player.get_state()
+        } else {
+            PlaybackState::Stopped
+        };
+        // While a cast session is active it owns the transport: the local
+        // pipeline is stopped, so its state would be a lie.
+        let cast = state
+            .cast
+            .snapshot()
+            .filter(|c| active_uid != 0 && c.owner_user_id == active_uid);
+        if let Some(cast) = cast.as_ref() {
+            // The local pipeline is stopped while casting, so its playhead is 0.
+            position = cast.position;
+            if cast.duration > 0.0 {
+                duration = cast.duration;
+            }
+            // The queue moves before the receiver has the new manifest. Until
+            // the session's loaded track matches, its format describes the old
+            // one.
+            format = if track
+                .as_ref()
+                .is_some_and(|current| cast.track_id == current.id)
+            {
+                Some(cast.format.clone())
+            } else {
+                None
+            };
+            volume = cast.volume;
+            playback_state = cast.state;
         }
-    } else {
-        Some(false)
-    };
+        let cast_json = match cast.as_ref() {
+            Some(cast) => json!({
+                "active": true,
+                "device_id": cast.device_id,
+                "device_name": cast.device_name,
+                // What the device can output (`tv`, `speaker`, `speaker_group`,
+                // `unknown`). The header's Cast button wears the active
+                // device's class, so the session carries it beside the name.
+                "kind": cast.kind,
+                "stream_blocked": cast.stream_blocked,
+                // The playhead is frozen until the receiver confirms that its
+                // clock is running: the UI must not run ahead of the audio
+                // while a LOAD, SEEK or resume is in flight.
+                "pending": cast.pending,
+                // The track the receiver has actually loaded. The queue can
+                // move first; this is what lets a client tell whether the
+                // playhead it is about to apply belongs to the track on screen.
+                "track_id": cast.track_id,
+            }),
+            None => json!({ "active": false }),
+        };
+        let (shuffle, repeat_mode) = if active_uid != 0 {
+            state.queue.playback_settings_for(active_uid).await
+        } else {
+            (false, "off".to_string())
+        };
 
-    let state_str = playback_state_str(playback_state);
-    let playback_error = state.playback_error.read().await.clone();
-    let auth_flow = state.auth.pkce_flow_snapshot().await;
+        let favorite = if let Some(ref t) = track {
+            match state.catalogue.favorite_cached(&t.id).await {
+                Some(fav) => Some(fav),
+                None => {
+                    state.catalogue.prime_favorites();
+                    None
+                }
+            }
+        } else {
+            Some(false)
+        };
 
-    let mut status = json!({
-        "state": state_str,
-        "track": track,
-        "duration": duration,
-        "format": format,
-        "volume": volume,
-        "repeat": repeat_mode,
-        "shuffle": shuffle,
-        "current_tlid": track.as_ref().and_then(|t| t.tlid),
-        "logged_in": logged_in,
-        "auth_flow": auth_flow,
-        "playback_error": playback_error,
-        "cast": cast_json,
-        "user": {
+        let state_str = playback_state_str(playback_state);
+        let playback_error = if active_uid != 0 {
+            state.playback_error.read().await.clone()
+        } else {
+            None
+        };
+        let auth_flow = state.auth.pkce_flow_snapshot().await;
+
+        // If an account transition occurred while sampling, retry once so we
+        // never expose fields from two different sessions together.
+        if attempt == 0 && state.auth.tokens.read().await.generation != auth_gen {
+            continue;
+        }
+
+        let mut status = json!({
+            "state": state_str,
+            "track": track,
+            "duration": duration,
+            "format": format,
+            "volume": volume,
+            "repeat": repeat_mode,
+            "shuffle": shuffle,
+            "current_tlid": track.as_ref().and_then(|t| t.tlid),
             "logged_in": logged_in,
-            "user_id": user_id,
-            "country_code": country_code
+            "auth_flow": auth_flow,
+            "playback_error": playback_error,
+            "cast": cast_json,
+            "user": {
+                "logged_in": logged_in,
+                "user_id": user_id,
+                "country_code": country_code
+            }
+        });
+        if let Some(favorite) = favorite {
+            status["favorite"] = json!(favorite);
         }
-    });
-    if let Some(favorite) = favorite {
-        status["favorite"] = json!(favorite);
+        if include_position {
+            status["position"] = json!(position);
+        }
+        return status;
     }
-    if include_position {
-        status["position"] = json!(position);
-    }
-    status
+    unreachable!()
 }
 
 fn playback_state_str(state: PlaybackState) -> &'static str {
@@ -818,10 +864,21 @@ async fn handle_action(state: &AppState, req: ActionRequest) -> Value {
         None
     };
 
+    let active_uid = state
+        .auth
+        .session_snapshot()
+        .await
+        .map(|s| s.user_id)
+        .unwrap_or(0);
+
     // A cast device owns playback while it is active: transport commands go to
     // it directly. Next/previous/jump stay in the normal path — the playback
     // loop re-loads the new track onto the device.
-    if state.cast.is_active() {
+    if state
+        .cast
+        .snapshot()
+        .is_some_and(|s| active_uid != 0 && s.owner_user_id == active_uid)
+    {
         let handled = match req.action.as_str() {
             "play" => {
                 state.cast.play();
@@ -854,10 +911,11 @@ async fn handle_action(state: &AppState, req: ActionRequest) -> Value {
             _ => false,
         };
         if handled {
-            let cur_track = state.queue.get_current_track().await;
+            let cur_track = state.queue.get_current_track_for(active_uid).await;
             let st = state
                 .cast
                 .snapshot()
+                .filter(|s| active_uid != 0 && s.owner_user_id == active_uid)
                 .map(|snapshot| snapshot.state)
                 .unwrap_or(PlaybackState::Stopped);
             drop(_playback_guard);
@@ -903,17 +961,23 @@ async fn handle_action(state: &AppState, req: ActionRequest) -> Value {
             }
         }
         "next" => {
-            if let Some(t) = state.queue.next_track_for_user().await {
-                // Update now_playing early for MPRIS clients (same as MPRIS path)
-                // The playback loop will also set it after successful play_uri.
-                let _ = state.now_playing.write().await.insert(t.clone());
-                let _ = state
-                    .play_trigger_tx
-                    .send(QueuedPlay::new(t, state.player.pause_generation()));
+            if active_uid != 0 && state.queue.owner_user_id().await == active_uid {
+                if let Some(t) = state.queue.next_track_for_user().await {
+                    // Update now_playing early for MPRIS clients (same as MPRIS path)
+                    // The playback loop will also set it after successful play_uri.
+                    let _ = state.now_playing.write().await.insert(t.clone());
+                    let _ = state
+                        .play_trigger_tx
+                        .send(QueuedPlay::new(t, state.player.pause_generation()));
+                }
             }
         }
         "previous" => {
-            let cast_pos = state.cast.snapshot().map(|snapshot| snapshot.position);
+            let cast_pos = state
+                .cast
+                .snapshot()
+                .filter(|s| active_uid != 0 && s.owner_user_id == active_uid)
+                .map(|snapshot| snapshot.position);
             let cur = cast_pos.unwrap_or_else(|| state.player.get_position());
             if cur >= 5.0 {
                 if cast_pos.is_some() {
@@ -923,17 +987,21 @@ async fn handle_action(state: &AppState, req: ActionRequest) -> Value {
                 {
                     warn!("Seek to restart failed: {e}");
                 }
-            } else if let Some(t) = state.queue.prev_track_for_user().await {
-                let _ = state.now_playing.write().await.insert(t.clone());
-                let _ = state
-                    .play_trigger_tx
-                    .send(QueuedPlay::new(t, state.player.pause_generation()));
+            } else if active_uid != 0 && state.queue.owner_user_id().await == active_uid {
+                if let Some(t) = state.queue.prev_track_for_user().await {
+                    let _ = state.now_playing.write().await.insert(t.clone());
+                    let _ = state
+                        .play_trigger_tx
+                        .send(QueuedPlay::new(t, state.player.pause_generation()));
+                }
             }
         }
         "play_next" => {
-            if let Some(val) = req.value {
-                if let Ok(item) = serde_json::from_value::<TrackItem>(val) {
-                    state.queue.play_next(item).await;
+            if active_uid != 0 {
+                if let Some(val) = req.value {
+                    if let Ok(item) = serde_json::from_value::<TrackItem>(val) {
+                        state.queue.play_next_for_account(active_uid, item).await;
+                    }
                 }
             }
         }
@@ -949,25 +1017,34 @@ async fn handle_action(state: &AppState, req: ActionRequest) -> Value {
         "volume" => {
             if let Some(val) = req.value.and_then(|v| v.as_f64()) {
                 state.player.set_volume(val);
+                if active_uid != 0 && state.player.owner_user_id() == 0 {
+                    state.player.set_owner_user_id(active_uid);
+                }
             }
         }
         "repeat" => {
-            if let Some(val) = req.value.and_then(|v| v.as_str().map(|s| s.to_string())) {
-                state.queue.set_repeat(&val).await;
+            if active_uid != 0 {
+                if let Some(val) = req.value.and_then(|v| v.as_str().map(|s| s.to_string())) {
+                    state.queue.set_repeat_for_account(active_uid, &val).await;
+                }
             }
         }
         "shuffle" => {
-            if let Some(val) = req.value.and_then(|v| v.as_bool()) {
-                state.queue.set_shuffle(val).await;
+            if active_uid != 0 {
+                if let Some(val) = req.value.and_then(|v| v.as_bool()) {
+                    state.queue.set_shuffle_for_account(active_uid, val).await;
+                }
             }
         }
         "jump" => {
-            if let Some(idx) = req.value.and_then(|v| v.as_u64().map(|n| n as usize)) {
-                if let Some(t) = state.queue.jump_to(idx).await {
-                    let _ = state.now_playing.write().await.insert(t.clone());
-                    let _ = state
-                        .play_trigger_tx
-                        .send(QueuedPlay::new(t, state.player.pause_generation()));
+            if active_uid != 0 && state.queue.owner_user_id().await == active_uid {
+                if let Some(idx) = req.value.and_then(|v| v.as_u64().map(|n| n as usize)) {
+                    if let Some(t) = state.queue.jump_to(idx).await {
+                        let _ = state.now_playing.write().await.insert(t.clone());
+                        let _ = state
+                            .play_trigger_tx
+                            .send(QueuedPlay::new(t, state.player.pause_generation()));
+                    }
                 }
             }
         }
@@ -975,7 +1052,7 @@ async fn handle_action(state: &AppState, req: ActionRequest) -> Value {
             let track_id =
                 if let Some(val) = req.value.and_then(|v| v.as_str().map(|s| s.to_string())) {
                     val
-                } else if let Some(t) = state.queue.get_current_track().await {
+                } else if let Some(t) = state.queue.get_current_track_for(active_uid).await {
                     t.id
                 } else {
                     String::new()
@@ -990,13 +1067,20 @@ async fn handle_action(state: &AppState, req: ActionRequest) -> Value {
         _ => {}
     }
 
-    let cur_track = state.queue.get_current_track().await;
+    let cur_track = state.queue.get_current_track_for(active_uid).await;
     // The cast session is authoritative while it is active; mpv is stopped.
     let st = state
         .cast
         .snapshot()
+        .filter(|s| active_uid != 0 && s.owner_user_id == active_uid)
         .map(|snapshot| snapshot.state)
-        .unwrap_or_else(|| state.player.get_state());
+        .unwrap_or_else(|| {
+            if active_uid != 0 && state.player.owner_user_id() == active_uid {
+                state.player.get_state()
+            } else {
+                PlaybackState::Stopped
+            }
+        });
     // The favourite flag is not part of the transport decision, and this
     // handler must never hold the transport lock across a TIDAL lookup: a
     // burst of skips would serialize here and starve the playback loop.
@@ -1019,12 +1103,15 @@ async fn handle_play(state: &AppState, req: PlayRequest) -> Value {
     let mut recent_to_record: Option<(u64, u64, RecentItem)> = None;
     let result = {
         let _playback_guard = state.playback_command_lock.clone().lock_owned().await;
-        let auth_snap = state.auth.session_snapshot().await;
+        let Some(snap) = state.auth.session_snapshot().await.filter(|s| s.user_id != 0) else {
+            return json!({ "ok": false, "error": "Not logged in" });
+        };
         if let Some(track) = state
             .queue
-            .set_queue(req.tracks, req.index, req.context)
+            .set_queue_for_account(snap.user_id, req.tracks, req.index, req.context)
             .await
         {
+            state.player.set_owner_user_id(snap.user_id);
             if let Some(mut context) = req.recent_context {
                 if context.item_type == "track" && context.track.is_none() {
                     context.track = Some(track.clone());
@@ -1038,9 +1125,7 @@ async fn handle_play(state: &AppState, req: PlayRequest) -> Value {
                     "own": context.own
                 });
                 state.queue.set_context_ref(Some(context_ref)).await;
-                if let Some(snap) = auth_snap.filter(|s| s.user_id != 0) {
-                    recent_to_record = Some((snap.generation, snap.user_id, context));
-                }
+                recent_to_record = Some((snap.generation, snap.user_id, context));
             }
             // Update now_playing early so MPRIS clients see the new track immediately
             // (queue is source of truth; this keeps now_playing in sync for any direct readers).
@@ -1074,7 +1159,13 @@ async fn get_user_artists(state: &AppState) -> Value {
 }
 
 async fn get_queue(state: &AppState) -> Value {
-    let q = state.queue.get_state().await;
+    let uid = state
+        .auth
+        .session_snapshot()
+        .await
+        .map(|s| s.user_id)
+        .unwrap_or(0);
+    let q = state.queue.get_state_for(uid).await;
     json!({
         "tracks": q.tracks,
         "index": q.current_index,
@@ -1084,7 +1175,13 @@ async fn get_queue(state: &AppState) -> Value {
 }
 
 async fn append_queue(state: &AppState, req: QueueAppendRequest) -> Value {
-    state.queue.append(req.tracks).await;
+    let uid = state
+        .auth
+        .session_snapshot()
+        .await
+        .map(|s| s.user_id)
+        .unwrap_or(0);
+    state.queue.append_for_account(uid, req.tracks).await;
     json!({ "ok": true })
 }
 
@@ -1104,7 +1201,10 @@ async fn get_cast_devices(state: &AppState, params: CastDevicesParams) -> Value 
 }
 
 async fn cast_connect(state: &AppState, req: CastConnectRequest) -> Value {
-    match state.cast.connect(&req.device_id).await {
+    let Some(snap) = state.auth.session_snapshot().await.filter(|s| s.user_id != 0) else {
+        return json!({ "ok": false, "error": "Not logged in" });
+    };
+    match state.cast.connect(&req.device_id, snap.user_id).await {
         Ok(device) => json!({ "ok": true, "device": device }),
         Err(error) => json!({ "ok": false, "error": error }),
     }
@@ -1486,85 +1586,109 @@ async fn get_lyrics(state: &AppState, params: LyricsParams) -> Value {
     }
 }
 
-async fn cleanup_after_login(state: &AppState, previous_uid: u64) {
-    state.catalogue.clear_cache();
-    *state.active_play.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    state.playback_reporter.clear();
+/// Builds the serialized account-transition hooks for both direct PKCE sign-in
+/// paths (`auth.pkce.start` clipboard watcher and `auth.pkce.complete`).
+///
+/// The hooks hold `playback_command_lock` across the token publish (matching
+/// `auth_logout`'s lock order), clear all previous-account playback, queue,
+/// cast, and cache state BEFORE `AuthManager::tokens` switches to the incoming
+/// user, and prune foreign on-disk state files under `state_io_lock` right
+/// after `tokens.generation` advances.
+pub(crate) fn pkce_login_hooks_with_dir(
+    state: &AppState,
+    state_dir: std::path::PathBuf,
+) -> PkceLoginHooks {
+    let lock_state = state.clone();
+    let before_state = state.clone();
+    let after_state = state.clone();
 
-    let active_uid = state
-        .auth
-        .session_snapshot()
-        .await
-        .map(|s| s.user_id)
-        .unwrap_or(0);
+    PkceLoginHooks {
+        lock_transition: Arc::new(move || {
+            let lock = lock_state.playback_command_lock.clone();
+            Box::pin(async move {
+                let guard = lock.lock_owned().await;
+                Box::new(guard) as Box<dyn std::any::Any + Send>
+            })
+        }),
+        before_publish: Arc::new(move |previous_uid, new_uid| {
+            let state = before_state.clone();
+            Box::pin(async move {
+                state.catalogue.clear_cache();
+                *state.active_play.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                state.playback_reporter.clear();
 
-    if previous_uid != 0 && previous_uid != active_uid {
-        let _playback_guard = state.playback_command_lock.clone().lock_owned().await;
-        state.cast.disconnect_for_logout().await;
-        state.player.reset_for_logout();
-        state.queue.clear().await;
-        *state.now_playing.write().await = None;
-        *state.playback_error.write().await = None;
-    }
+                let queue_owner = state.queue.owner_user_id().await;
+                let player_owner = state.player.owner_user_id();
+                let cast_owner = state
+                    .cast
+                    .snapshot()
+                    .map(|s| s.owner_user_id)
+                    .unwrap_or(0);
+                let foreign_playback = (queue_owner != 0 && queue_owner != new_uid)
+                    || (player_owner != 0 && player_owner != new_uid)
+                    || (cast_owner != 0 && cast_owner != new_uid);
+                let same_account =
+                    previous_uid != 0 && previous_uid == new_uid && !foreign_playback;
 
-    let recent_cleared = {
-        state
-            .recent_searches
-            .write()
-            .await
-            .clear_if_foreign(active_uid);
-        state.recent.write().await.clear_if_foreign(active_uid)
-    };
-    prune_foreign_account_state_files(&state.state_io_lock, &AuthManager::state_dir(), active_uid)
-        .await;
-    if recent_cleared {
-        let _ = state.events.send(crate::rpc::Event::RecentChanged);
+                if !same_account {
+                    state.cast.disconnect_for_logout().await;
+                    state.player.reset_for_logout();
+                    state.queue.clear().await;
+                    *state.now_playing.write().await = None;
+                    *state.playback_error.write().await = None;
+                }
+
+                state
+                    .recent_searches
+                    .write()
+                    .await
+                    .clear_if_foreign(new_uid);
+                state.recent.write().await.clear_if_foreign(new_uid);
+            })
+        }),
+        after_publish: Arc::new(move |previous_uid, new_uid| {
+            let state = after_state.clone();
+            let state_dir = state_dir.clone();
+            Box::pin(async move {
+                state.catalogue.clear_cache();
+                *state.active_play.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                state.playback_reporter.clear();
+
+                let recent_cleared = {
+                    state
+                        .recent_searches
+                        .write()
+                        .await
+                        .clear_if_foreign(new_uid);
+                    state.recent.write().await.clear_if_foreign(new_uid)
+                };
+                prune_foreign_account_state_files(&state.state_io_lock, &state_dir, new_uid).await;
+                if previous_uid != new_uid || recent_cleared {
+                    let _ = state.events.send(crate::rpc::Event::RecentChanged);
+                }
+            })
+        }),
     }
 }
 
+fn pkce_login_hooks(state: &AppState) -> PkceLoginHooks {
+    pkce_login_hooks_with_dir(state, AuthManager::state_dir())
+}
+
 async fn auth_pkce_start(state: &AppState) -> Value {
-    let previous_uid = state
-        .auth
-        .session_snapshot()
-        .await
-        .map(|s| s.user_id)
-        .unwrap_or(0);
-    let state_for_complete = state.clone();
-    let on_complete = std::sync::Arc::new(move || {
-        // Immediately clear synchronous session caches, then prune any foreign
-        // in-memory/on-disk state if this login switched accounts without an
-        // explicit logout.
-        state_for_complete.catalogue.clear_cache();
-        *state_for_complete
-            .active_play
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        state_for_complete.playback_reporter.clear();
-        let async_state = state_for_complete.clone();
-        tokio::spawn(async move {
-            cleanup_after_login(&async_state, previous_uid).await;
-        });
-    });
-    match state.auth.start_pkce_auth(on_complete).await {
+    match state.auth.start_pkce_auth(pkce_login_hooks(state)).await {
         Ok(res) => serde_json::to_value(res).unwrap_or_default(),
         Err(e) => json!({ "error": e }),
     }
 }
 
 async fn auth_pkce_complete(state: &AppState, params: AuthPkceCompleteParams) -> Value {
-    let previous_uid = state
+    match state
         .auth
-        .session_snapshot()
+        .complete_pkce_auth(&params.redirect_url, pkce_login_hooks(state))
         .await
-        .map(|s| s.user_id)
-        .unwrap_or(0);
-    match state.auth.complete_pkce_auth(&params.redirect_url).await {
-        Ok(success) => {
-            if success {
-                cleanup_after_login(state, previous_uid).await;
-            }
-            json!({ "success": success })
-        }
+    {
+        Ok(success) => json!({ "success": success }),
         Err(e) => json!({ "success": false, "error": e }),
     }
 }
@@ -1962,5 +2086,425 @@ mod tests {
         assert!(searches.queries_for(0).is_empty());
         searches.clear_if_foreign(2002);
         assert!(searches.queries_for(1001).is_empty());
+    }
+
+    async fn test_app_state(user_id: u64, generation: u64) -> super::AppState {
+        use crate::auth::{AuthManager, SessionTokens};
+        use crate::cast::CastManager;
+        use crate::catalogue::CatalogueManager;
+        use crate::events::PlaybackReporter;
+        use crate::mpv::MpvPlayer;
+        use crate::queue::QueueManager;
+        use std::sync::Arc;
+        use tokio::sync::{Mutex, RwLock};
+
+        let (eos_tx, _eos_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (refresh_tx, _refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stall_tx, _stall_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (started_tx, _started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (play_tx, _play_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cast_event_tx, _cast_event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events_tx, _) = tokio::sync::broadcast::channel(16);
+
+        let tokens = if user_id == 0 {
+            SessionTokens {
+                generation,
+                ..SessionTokens::default()
+            }
+        } else {
+            SessionTokens {
+                access_token: format!("access-{user_id}-{generation}"),
+                refresh_token: format!("refresh-{user_id}"),
+                user_id,
+                client_id: "6BDSRdpK9hqEBTgU".to_string(),
+                country_code: "US".to_string(),
+                expires_at: 2_000_000_000,
+                generation,
+            }
+        };
+        let auth = Arc::new(AuthManager::new_for_test(tokens));
+        let player = Arc::new(MpvPlayer::new(eos_tx, refresh_tx, stall_tx, started_tx).unwrap());
+        let queue = Arc::new(QueueManager::new());
+        let catalogue = Arc::new(CatalogueManager::new(auth.clone()));
+        let playback_error = Arc::new(RwLock::new(None));
+        let cast = CastManager::start(
+            player.clone(),
+            queue.clone(),
+            catalogue.clone(),
+            play_tx.clone(),
+            cast_event_tx,
+            playback_error.clone(),
+        )
+        .await;
+        let recent_sync_notify = Arc::new(tokio::sync::Notify::new());
+        let playback_reporter =
+            PlaybackReporter::spawn(auth.clone(), catalogue.clone(), recent_sync_notify);
+
+        super::AppState {
+            player,
+            queue,
+            catalogue,
+            auth,
+            cast,
+            playback_reporter,
+            active_play: Arc::new(std::sync::Mutex::new(None)),
+            recent_searches: Arc::new(RwLock::new(super::RecentSearchesStore::default())),
+            recent: Arc::new(RwLock::new(RecentStore::default())),
+            state_io_lock: Arc::new(Mutex::new(())),
+            playback_command_lock: Arc::new(Mutex::new(())),
+            play_trigger_tx: play_tx,
+            now_playing: Arc::new(RwLock::new(None)),
+            playback_error,
+            events: events_tx,
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_sign_in_clears_previous_account_before_publishing_and_blocks_persistence_leak() {
+        use crate::auth::ParsedPkceSession;
+        use crate::queue::{QueueSnapshot, TrackItem};
+        use crate::state_store::{load_account_state, persist_account_state};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "omarchy-tidalplayer-direct-signin-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let state = test_app_state(1001, 1).await;
+        let track_a = TrackItem {
+            id: "track-a-1".into(),
+            title: "Account A Song".into(),
+            artist: "Artist A".into(),
+            duration: 210.0,
+            ..Default::default()
+        };
+        state
+            .queue
+            .set_queue_for_account(1001, vec![track_a.clone()], 0, Some("Account A Mix".into()))
+            .await;
+        state.queue.set_shuffle_for_account(1001, true).await;
+        state.queue.set_repeat_for_account(1001, "all").await;
+        state.player.set_owner_user_id(1001);
+        state.player.restore_parked_state(&track_a, 42.5).unwrap();
+        *state.now_playing.write().await = Some(track_a.clone());
+        *state.playback_error.write().await = Some(super::PlaybackError {
+            id: 1,
+            message: "Account A error".into(),
+        });
+        state
+            .recent_searches
+            .write()
+            .await
+            .add(1001, "account a query".into());
+        state
+            .recent
+            .write()
+            .await
+            .record_local(1001, recent("album", "album-a"), 100);
+
+        // Seed Account A's persisted queue & playback files on disk.
+        let snap_a = state.queue.snapshot_for(1001).await.unwrap();
+        assert!(
+            persist_account_state(
+                &state.auth,
+                &state.state_io_lock,
+                &dir,
+                "queue.json",
+                1,
+                1001,
+                &snap_a,
+            )
+            .await
+        );
+        let player_a = crate::current_player_state_with_cast_for(
+            &state.player,
+            &state.queue,
+            Some(&state.cast),
+            1001,
+        )
+        .await
+        .unwrap();
+        assert!(
+            persist_account_state(
+                &state.auth,
+                &state.state_io_lock,
+                &dir,
+                "playback.json",
+                1,
+                1001,
+                &player_a,
+            )
+            .await
+        );
+
+        // Run concurrent status/queue readers AND persist-task loops across the
+        // entire direct sign-in transition from Account A (1001) to Account B (2002).
+        let stop = Arc::new(AtomicBool::new(false));
+        let observer_stop = stop.clone();
+        let observer_state = state.clone();
+        let observer_dir = dir.clone();
+        let observer = tokio::spawn(async move {
+            while !observer_stop.load(Ordering::Relaxed) {
+                let status = super::status_json(&observer_state, true).await;
+                if status["user"]["user_id"].as_u64() == Some(2002) {
+                    assert!(
+                        status["track"].is_null(),
+                        "Account B status must never expose Account A track: {status}"
+                    );
+                    assert_eq!(status["shuffle"].as_bool(), Some(false));
+                    assert_eq!(status["repeat"].as_str(), Some("off"));
+                    assert!(status["playback_error"].is_null());
+                }
+                let q = super::get_queue(&observer_state).await;
+                if observer_state
+                    .auth
+                    .session_snapshot()
+                    .await
+                    .is_some_and(|s| s.user_id == 2002)
+                {
+                    assert_eq!(
+                        q["tracks"].as_array().map(|a| a.len()).unwrap_or(0),
+                        0,
+                        "Account B queue must never expose Account A tracks: {q}"
+                    );
+                }
+                if let Some(snap) = observer_state
+                    .auth
+                    .session_snapshot()
+                    .await
+                    .filter(|s| s.user_id != 0)
+                {
+                    if let Some(qsnap) = observer_state.queue.snapshot_for(snap.user_id).await {
+                        persist_account_state(
+                            &observer_state.auth,
+                            &observer_state.state_io_lock,
+                            &observer_dir,
+                            "queue.json",
+                            snap.generation,
+                            snap.user_id,
+                            &qsnap,
+                        )
+                        .await;
+                    }
+                    if let Some(psnap) = crate::current_player_state_with_cast_for(
+                        &observer_state.player,
+                        &observer_state.queue,
+                        Some(&observer_state.cast),
+                        snap.user_id,
+                    )
+                    .await
+                    {
+                        persist_account_state(
+                            &observer_state.auth,
+                            &observer_state.state_io_lock,
+                            &observer_dir,
+                            "playback.json",
+                            snap.generation,
+                            snap.user_id,
+                            &psnap,
+                        )
+                        .await;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+
+        // Wrap `before_publish` to pause briefly while clearing so the
+        // concurrent observer definitely runs mid-transition, and assert that
+        // `auth.session_snapshot()` is STILL Account A throughout `before_publish`.
+        let inner_hooks = super::pkce_login_hooks_with_dir(&state, dir.clone());
+        let auth_check = state.auth.clone();
+        let inner_before = inner_hooks.before_publish.clone();
+        let instrumented_hooks = crate::auth::PkceLoginHooks {
+            lock_transition: inner_hooks.lock_transition,
+            before_publish: Arc::new(move |prev_uid, new_uid| {
+                let auth_check = auth_check.clone();
+                let inner_before = inner_before.clone();
+                Box::pin(async move {
+                    assert_eq!(prev_uid, 1001);
+                    assert_eq!(new_uid, 2002);
+                    assert_eq!(
+                        auth_check.session_snapshot().await.map(|s| s.user_id),
+                        Some(1001),
+                        "new session must not be published before clearing outgoing state"
+                    );
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    inner_before(prev_uid, new_uid).await;
+                    assert_eq!(
+                        auth_check.session_snapshot().await.map(|s| s.user_id),
+                        Some(1001),
+                        "new session must stay unpublished until outgoing state is cleared"
+                    );
+                })
+            }),
+            after_publish: inner_hooks.after_publish,
+        };
+
+        let committed = state
+            .auth
+            .commit_pkce_for_test(
+                dir.join("session.json"),
+                ParsedPkceSession {
+                    access_token: "access-2002-2".into(),
+                    refresh_token: "refresh-2002".into(),
+                    user_id: 2002,
+                    country_code: "GB".into(),
+                    expires_at: 2_000_000_000,
+                },
+                &instrumented_hooks,
+            )
+            .await;
+        assert!(committed);
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        stop.store(true, Ordering::Relaxed);
+        observer.await.unwrap();
+
+        // Account B is now active and all Account A state (memory + disk) is gone.
+        assert_eq!(
+            state.auth.session_snapshot().await.map(|s| s.user_id),
+            Some(2002)
+        );
+        assert_eq!(state.queue.owner_user_id().await, 0);
+        assert_eq!(state.player.owner_user_id(), 0);
+        assert!(state.now_playing.read().await.is_none());
+        assert!(state.playback_error.read().await.is_none());
+        assert!(state.recent_searches.read().await.queries_for(2002).is_empty());
+        assert!(state.recent.read().await.merged_items_for(2002, 200).is_empty());
+        assert!(
+            load_account_state::<QueueSnapshot>(&dir, "queue.json", 2002).is_none(),
+            "Account A queue must never be persisted under Account B"
+        );
+        assert!(
+            load_account_state::<crate::mpv::PersistedPlayerState>(&dir, "playback.json", 2002)
+                .is_none(),
+            "Account A player state must never be persisted under Account B"
+        );
+        assert!(!dir.join("queue.json").exists());
+        assert!(!dir.join("playback.json").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn account_bound_snapshots_refuse_foreign_queue_and_player_even_without_clear() {
+        use crate::queue::TrackItem;
+
+        let state = test_app_state(1001, 1).await;
+        let track_a = TrackItem {
+            id: "track-a-foreign".into(),
+            title: "Secret Track".into(),
+            artist: "Secret Artist".into(),
+            duration: 180.0,
+            ..Default::default()
+        };
+        state
+            .queue
+            .set_queue_for_account(1001, vec![track_a.clone()], 0, Some("Secret Playlist".into()))
+            .await;
+        state.queue.set_shuffle_for_account(1001, true).await;
+        state.queue.set_repeat_for_account(1001, "track").await;
+        state.player.set_owner_user_id(1001);
+        state.player.restore_parked_state(&track_a, 33.0).unwrap();
+
+        // Simulate Account B being active while queue/player still hold Account A's data.
+        {
+            let mut tokens = state.auth.tokens.write().await;
+            tokens.generation += 1;
+            tokens.user_id = 2002;
+            tokens.access_token = "access-2002".into();
+        }
+
+        // Snapshots for Account B must refuse Account A's queue and player state.
+        assert!(state.queue.snapshot_for(2002).await.is_none());
+        assert!(state.queue.get_current_track_for(2002).await.is_none());
+        assert_eq!(
+            state.queue.playback_settings_for(2002).await,
+            (false, "off".to_string())
+        );
+        assert!(state.player.persisted_state_for(2002).is_none());
+        assert!(
+            crate::current_player_state_with_cast_for(
+                &state.player,
+                &state.queue,
+                Some(&state.cast),
+                2002,
+            )
+            .await
+            .is_none()
+        );
+
+        let status = super::status_json(&state, true).await;
+        assert_eq!(status["user"]["user_id"].as_u64(), Some(2002));
+        assert!(status["track"].is_null());
+        assert_eq!(status["shuffle"].as_bool(), Some(false));
+        assert_eq!(status["repeat"].as_str(), Some("off"));
+        assert_eq!(status["position"].as_f64(), Some(0.0));
+
+        let q = super::get_queue(&state).await;
+        assert_eq!(q["tracks"].as_array().map(|a| a.len()), Some(0));
+    }
+
+    #[tokio::test]
+    async fn direct_relogin_for_same_account_preserves_queue_and_playback() {
+        use crate::auth::ParsedPkceSession;
+        use crate::queue::TrackItem;
+
+        let dir = std::env::temp_dir().join(format!(
+            "omarchy-tidalplayer-same-account-relogin-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let state = test_app_state(1001, 1).await;
+        let track_a = TrackItem {
+            id: "track-a-keep".into(),
+            title: "Keep Playing".into(),
+            artist: "Artist A".into(),
+            duration: 200.0,
+            ..Default::default()
+        };
+        state
+            .queue
+            .set_queue_for_account(1001, vec![track_a.clone()], 0, Some("My Queue".into()))
+            .await;
+        state.player.set_owner_user_id(1001);
+        state.player.restore_parked_state(&track_a, 15.0).unwrap();
+
+        let hooks = super::pkce_login_hooks_with_dir(&state, dir.clone());
+        let committed = state
+            .auth
+            .commit_pkce_for_test(
+                dir.join("session.json"),
+                ParsedPkceSession {
+                    access_token: "access-1001-refreshed".into(),
+                    refresh_token: "refresh-1001-new".into(),
+                    user_id: 1001,
+                    country_code: "US".into(),
+                    expires_at: 2_000_000_000,
+                },
+                &hooks,
+            )
+            .await;
+        assert!(committed);
+        assert_eq!(state.queue.owner_user_id().await, 1001);
+        assert_eq!(state.player.owner_user_id(), 1001);
+        assert_eq!(
+            state
+                .queue
+                .get_current_track_for(1001)
+                .await
+                .map(|t| t.id),
+            Some("track-a-keep".to_string())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

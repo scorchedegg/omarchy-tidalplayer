@@ -146,6 +146,8 @@ impl Default for QueueSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct QueueState {
+    #[serde(skip)]
+    pub owner_user_id: u64,
     pub tracks: Vec<TrackItem>,
     pub default_tracks: Vec<TrackItem>,
     pub current_index: usize,
@@ -207,6 +209,7 @@ fn next_tlid(state: &QueueState) -> u64 {
 impl Default for QueueState {
     fn default() -> Self {
         Self {
+            owner_user_id: 0,
             tracks: Vec::new(),
             default_tracks: Vec::new(),
             current_index: 0,
@@ -271,19 +274,32 @@ impl QueueManager {
         self.revision.load(Ordering::SeqCst)
     }
 
-    /// Empties the queue and context metadata (used on logout so the next
-    /// account never inherits the previous session's tracks).
+    /// Returns the TIDAL user id that owns the live queue, or `0` when
+    /// logged out / cleared.
+    pub async fn owner_user_id(&self) -> u64 {
+        self.state.read().await.owner_user_id
+    }
+
+    /// Empties the queue, context metadata, and playback settings (used on
+    /// logout and direct account switches so the next account never inherits
+    /// the previous session's tracks or settings).
     pub async fn clear(&self) {
         let mut state = self.state.write().await;
+        state.owner_user_id = 0;
         state.tracks.clear();
         state.default_tracks.clear();
         state.current_index = 0;
+        state.repeat_mode = "off".to_string();
+        state.shuffle = false;
         state.playing_context.clear();
         state.context_ref = None;
-        self.mark_dirty();
+        self.dirty.store(false, Ordering::SeqCst);
+        self.settings_dirty.store(false, Ordering::SeqCst);
+        self.revision.fetch_add(1, Ordering::SeqCst);
     }
 
     /// The static list to persist in `queue.json`.
+    #[cfg(test)]
     pub async fn snapshot(&self) -> QueueSnapshot {
         let state = self.state.read().await;
         QueueSnapshot {
@@ -294,10 +310,63 @@ impl QueueManager {
         }
     }
 
+    /// Returns the static queue snapshot only when it belongs to `user_id`
+    /// (`user_id != 0` and `state.owner_user_id == user_id`).
+    pub async fn snapshot_for(&self, user_id: u64) -> Option<QueueSnapshot> {
+        if user_id == 0 {
+            return None;
+        }
+        let state = self.state.read().await;
+        if state.owner_user_id != user_id {
+            return None;
+        }
+        Some(QueueSnapshot {
+            tracks: state.tracks.clone(),
+            default_tracks: state.default_tracks.clone(),
+            playing_context: state.playing_context.clone(),
+            context_ref: state.context_ref.clone(),
+        })
+    }
+
+    /// Restores a persisted snapshot bound to `owner_user_id`, or clears the
+    /// queue when `owner_user_id == 0`.
+    pub async fn restore_for_account(
+        &self,
+        owner_user_id: u64,
+        snapshot: QueueSnapshot,
+        shuffle: bool,
+        repeat_mode: &str,
+    ) -> Option<TrackItem> {
+        if owner_user_id == 0 {
+            self.clear().await;
+            return None;
+        }
+        let state = QueueState {
+            owner_user_id,
+            default_tracks: if snapshot.default_tracks.is_empty() {
+                snapshot.tracks.clone()
+            } else {
+                snapshot.default_tracks
+            },
+            tracks: snapshot.tracks,
+            current_index: 0,
+            repeat_mode: normalize_repeat_mode(repeat_mode),
+            shuffle,
+            playing_context: snapshot.playing_context,
+            context_ref: snapshot.context_ref,
+        };
+        let current = state.tracks.first().cloned();
+        *self.state.write().await = state;
+        self.dirty.store(false, Ordering::SeqCst);
+        self.settings_dirty.store(false, Ordering::SeqCst);
+        current
+    }
+
     /// Replaces the queue from a persisted snapshot after startup. The caller
     /// then selects the track named by `playback.json`; the stream stays
     /// stopped until Play. Settings are restored without replaying the
     /// shuffle toggle, so the persisted order is kept exactly.
+    #[cfg(test)]
     pub async fn restore(
         &self,
         snapshot: QueueSnapshot,
@@ -307,6 +376,7 @@ impl QueueManager {
         // Settings are restored even when the queue file is gone: the caller
         // may still rebuild the queue around a persisted player track.
         let state = QueueState {
+            owner_user_id: 0,
             default_tracks: if snapshot.default_tracks.is_empty() {
                 snapshot.tracks.clone()
             } else {
@@ -360,8 +430,60 @@ impl QueueManager {
         (state.shuffle, state.repeat_mode.clone())
     }
 
+    /// Account-bound shuffle/repeat settings; returns defaults when logged out
+    /// or when the queue belongs to a different account.
+    pub async fn playback_settings_for(&self, user_id: u64) -> (bool, String) {
+        if user_id == 0 {
+            return (false, "off".to_string());
+        }
+        let state = self.state.read().await;
+        if state.owner_user_id != user_id {
+            return (false, "off".to_string());
+        }
+        (state.shuffle, state.repeat_mode.clone())
+    }
+
+    fn reset_if_foreign_locked(state: &mut QueueState, owner_user_id: u64) {
+        if state.owner_user_id != 0 && state.owner_user_id != owner_user_id {
+            state.tracks.clear();
+            state.default_tracks.clear();
+            state.current_index = 0;
+            state.repeat_mode = "off".to_string();
+            state.shuffle = false;
+            state.playing_context.clear();
+            state.context_ref = None;
+        }
+        state.owner_user_id = owner_user_id;
+    }
+
+    pub async fn set_queue_for_account(
+        &self,
+        owner_user_id: u64,
+        tracks: Vec<TrackItem>,
+        start_index: usize,
+        context: Option<String>,
+    ) -> Option<TrackItem> {
+        if owner_user_id == 0 {
+            return None;
+        }
+        self.set_queue_inner(Some(owner_user_id), tracks, start_index, context)
+            .await
+    }
+
+    #[cfg(test)]
     pub async fn set_queue(
         &self,
+        tracks: Vec<TrackItem>,
+        start_index: usize,
+        context: Option<String>,
+    ) -> Option<TrackItem> {
+        self.set_queue_inner(None, tracks, start_index, context)
+            .await
+    }
+
+    async fn set_queue_inner(
+        &self,
+        owner_user_id: Option<u64>,
         tracks: Vec<TrackItem>,
         start_index: usize,
         context: Option<String>,
@@ -388,6 +510,9 @@ impl QueueManager {
         let mut tracks = playable;
 
         let mut state = self.state.write().await;
+        if let Some(uid) = owner_user_id {
+            Self::reset_if_foreign_locked(&mut state, uid);
+        }
         self.mark_dirty();
         let mut idx = idx.unwrap_or(0);
 
@@ -430,6 +555,19 @@ impl QueueManager {
 
     pub async fn get_current_track(&self) -> Option<TrackItem> {
         let state = self.state.read().await;
+        state.tracks.get(state.current_index).cloned()
+    }
+
+    /// Account-bound current track; returns `None` when logged out or when the
+    /// queue belongs to a different account.
+    pub async fn get_current_track_for(&self, user_id: u64) -> Option<TrackItem> {
+        if user_id == 0 {
+            return None;
+        }
+        let state = self.state.read().await;
+        if state.owner_user_id != user_id {
+            return None;
+        }
         state.tracks.get(state.current_index).cloned()
     }
 
@@ -536,12 +674,16 @@ impl QueueManager {
         }
     }
 
-    pub async fn append(&self, mut new_tracks: Vec<TrackItem>) {
+    pub async fn append_for_account(&self, owner_user_id: u64, mut new_tracks: Vec<TrackItem>) {
+        if owner_user_id == 0 {
+            return;
+        }
         new_tracks.retain(|t| t.available);
         if new_tracks.is_empty() {
             return;
         }
         let mut state = self.state.write().await;
+        Self::reset_if_foreign_locked(&mut state, owner_user_id);
         let start_tlid = next_tlid(&state);
         for (i, t) in new_tracks.iter_mut().enumerate() {
             t.tlid = Some(start_tlid + i as u64);
@@ -551,11 +693,12 @@ impl QueueManager {
         self.mark_dirty();
     }
 
-    pub async fn play_next(&self, mut track: TrackItem) {
-        if !track.available {
+    pub async fn play_next_for_account(&self, owner_user_id: u64, mut track: TrackItem) {
+        if owner_user_id == 0 || !track.available {
             return;
         }
         let mut state = self.state.write().await;
+        Self::reset_if_foreign_locked(&mut state, owner_user_id);
         let insert_idx = if state.tracks.is_empty() {
             0
         } else {
@@ -584,14 +727,37 @@ impl QueueManager {
         self.mark_dirty();
     }
 
+    pub async fn set_repeat_for_account(&self, owner_user_id: u64, mode: &str) {
+        if owner_user_id == 0 {
+            return;
+        }
+        let mut state = self.state.write().await;
+        Self::reset_if_foreign_locked(&mut state, owner_user_id);
+        state.repeat_mode = normalize_repeat_mode(mode);
+        self.mark_settings_dirty();
+    }
+
     pub async fn set_repeat(&self, mode: &str) {
         let mut state = self.state.write().await;
         state.repeat_mode = normalize_repeat_mode(mode);
         self.mark_settings_dirty();
     }
 
+    pub async fn set_shuffle_for_account(&self, owner_user_id: u64, enabled: bool) {
+        if owner_user_id == 0 {
+            return;
+        }
+        let mut state = self.state.write().await;
+        Self::reset_if_foreign_locked(&mut state, owner_user_id);
+        self.apply_shuffle_locked(&mut state, enabled);
+    }
+
     pub async fn set_shuffle(&self, enabled: bool) {
         let mut state = self.state.write().await;
+        self.apply_shuffle_locked(&mut state, enabled);
+    }
+
+    fn apply_shuffle_locked(&self, state: &mut QueueState, enabled: bool) {
         if state.shuffle == enabled {
             return;
         }
@@ -661,8 +827,22 @@ impl QueueManager {
         }
     }
 
+    #[cfg(test)]
     pub async fn get_state(&self) -> QueueState {
         self.state.read().await.clone()
+    }
+
+    /// Account-bound live queue state; returns an empty default state when
+    /// logged out or when the queue belongs to a different account.
+    pub async fn get_state_for(&self, user_id: u64) -> QueueState {
+        if user_id == 0 {
+            return QueueState::default();
+        }
+        let state = self.state.read().await;
+        if state.owner_user_id != user_id {
+            return QueueState::default();
+        }
+        state.clone()
     }
 
     /// Lightweight snapshot for the 100 ms MPRIS property watcher so it never

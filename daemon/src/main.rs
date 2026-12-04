@@ -320,10 +320,59 @@ fn migrate_legacy_state_dir(base: &Path) {
     }
 }
 
-/// The full playback snapshot: the player's playhead when it has one, the
-/// queue's selected track when the player is stopped, and the session's
-/// shuffle/repeat settings. `playback.json` is the source of truth for all of
-/// it; `queue.json` only stores the static list.
+/// Account-bound playback snapshot for `user_id`. Returns `None` when
+/// `user_id == 0`, when player/queue/cast belongs to a different account, or
+/// when none of them holds state owned by `user_id` yet — ensuring neither the
+/// periodic writer nor shutdown flush can serialize one account's state under
+/// another account.
+pub(crate) async fn current_player_state_with_cast_for(
+    player: &MpvPlayer,
+    queue: &QueueManager,
+    cast: Option<&cast::CastManager>,
+    user_id: u64,
+) -> Option<PersistedPlayerState> {
+    if user_id == 0 {
+        return None;
+    }
+    let player_owner = player.owner_user_id();
+    let queue_owner = queue.owner_user_id().await;
+    let cast_snap = cast.and_then(|c| c.snapshot());
+    if (player_owner != 0 && player_owner != user_id)
+        || (queue_owner != 0 && queue_owner != user_id)
+        || cast_snap
+            .as_ref()
+            .is_some_and(|c| c.owner_user_id != 0 && c.owner_user_id != user_id)
+    {
+        return None;
+    }
+    let cast_owned = cast_snap
+        .as_ref()
+        .is_some_and(|c| c.owner_user_id == user_id);
+    if player_owner != user_id && queue_owner != user_id && !cast_owned {
+        return None;
+    }
+    let mut state = player.persisted_state_for(user_id)?;
+    if let Some(cast_snap) = cast_snap.filter(|c| c.owner_user_id == user_id) {
+        state.position = cast_snap.position.max(0.0);
+        state.volume = cast_snap.volume;
+    }
+    if state.track.is_none() {
+        state.track = queue.get_current_track_for(user_id).await;
+    }
+    let (shuffle, repeat_mode) = queue.playback_settings_for(user_id).await;
+    state.shuffle = shuffle;
+    state.repeat_mode = repeat_mode;
+    let final_player_owner = player.owner_user_id();
+    let final_queue_owner = queue.owner_user_id().await;
+    if (final_player_owner != 0 && final_player_owner != user_id)
+        || (final_queue_owner != 0 && final_queue_owner != user_id)
+    {
+        return None;
+    }
+    Some(state)
+}
+
+#[cfg(test)]
 async fn current_player_state_with_cast(
     player: &MpvPlayer,
     queue: &QueueManager,
@@ -465,6 +514,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         load_account_state(&state_dir, "playback.json", startup_user_id);
     if let Some(saved) = &saved_player_state {
         player.set_volume(saved.volume);
+        if startup_user_id != 0 {
+            player.set_owner_user_id(startup_user_id);
+        }
     }
     let snapshot: Option<QueueSnapshot> =
         load_account_state::<QueueSnapshot>(&state_dir, "queue.json", startup_user_id)
@@ -474,7 +526,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map(|state| (state.shuffle, state.repeat_mode.as_str()))
         .unwrap_or((false, "off"));
     queue
-        .restore(snapshot.clone().unwrap_or_default(), shuffle, repeat_mode)
+        .restore_for_account(
+            startup_user_id,
+            snapshot.clone().unwrap_or_default(),
+            shuffle,
+            repeat_mode,
+        )
         .await;
     if let Some(snapshot) = snapshot {
         info!(
@@ -493,9 +550,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         restored_current = queue.restore_selection(saved.track.as_ref()).await;
     }
     if restored_current.is_none() {
-        restored_current = queue.get_current_track().await;
+        restored_current = queue.get_current_track_for(startup_user_id).await;
     }
     if let Some(track) = restored_current {
+        if startup_user_id != 0 {
+            player.set_owner_user_id(startup_user_id);
+        }
         player.mark_stream_stale();
         if let Some(saved) = saved_player_state.as_ref().filter(|saved| {
             saved
@@ -537,7 +597,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             };
             if persist_queue.take_dirty() {
-                let snapshot = persist_queue.snapshot().await;
+                let Some(snapshot) = persist_queue.snapshot_for(snap.user_id).await else {
+                    continue;
+                };
                 persist_account_state(
                     &persist_queue_auth,
                     &persist_queue_io_lock,
@@ -578,19 +640,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             let cast_playing = persist_cast
                 .snapshot()
-                .is_some_and(|snap| snap.state == PlaybackState::Playing);
-            let playing = cast_playing || persist_player.get_state() == PlaybackState::Playing;
+                .is_some_and(|c| c.owner_user_id == snap.user_id && c.state == PlaybackState::Playing);
+            let local_playing = persist_player.owner_user_id() == snap.user_id
+                && persist_player.get_state() == PlaybackState::Playing;
+            let playing = cast_playing || local_playing;
             let player_dirty = persist_player.take_persist_dirty();
             let settings_dirty = persist_state_queue.take_settings_dirty();
             if !playing && !player_dirty && !settings_dirty {
                 continue;
             }
-            let state = current_player_state_with_cast(
+            let Some(state) = current_player_state_with_cast_for(
                 &persist_player,
                 &persist_state_queue,
                 Some(&persist_cast),
+                snap.user_id,
             )
-            .await;
+            .await
+            else {
+                continue;
+            };
             if last_written
                 .as_ref()
                 .is_some_and(|(g, u, s)| *g == snap.generation && *u == snap.user_id && *s == state)
@@ -646,21 +714,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut paused_since: Option<std::time::Instant> = None;
             loop {
                 interval.tick().await;
-                let Some(account) = auth
-                    .session_snapshot()
-                    .await
-                    .and_then(|snap| PlaybackAccount::from_snapshot(&snap))
-                else {
+                let Some((auth_uid, account)) = auth.session_snapshot().await.and_then(|snap| {
+                    let uid = snap.user_id;
+                    PlaybackAccount::from_snapshot(&snap).map(|account| (uid, account))
+                }) else {
                     paused_since = None;
                     *active_play.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     continue;
                 };
 
-                let q = queue.get_state().await;
+                let q = queue.get_state_for(auth_uid).await;
                 let current_track = q.tracks.get(q.current_index).cloned();
                 let context_ref = q.context_ref;
 
-                let cast_snap = cast.snapshot();
+                let cast_snap = cast.snapshot().filter(|c| c.owner_user_id == auth_uid);
                 let (state, pos, dur, resolved_quality) = match cast_snap {
                     Some(snap) => {
                         let q_str = current_track
@@ -669,7 +736,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .map(|_| snap.format.quality.clone());
                         (snap.state, snap.position, snap.duration, q_str)
                     }
-                    None => {
+                    None if player.owner_user_id() == auth_uid => {
                         let q_str = current_track
                             .as_ref()
                             .and_then(|t| player.format_for(&t.id))
@@ -681,6 +748,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             q_str,
                         )
                     }
+                    None => (PlaybackState::Stopped, 0.0, 0.0, None),
                 };
 
                 let mut guard = active_play.lock().unwrap_or_else(|e| e.into_inner());
@@ -782,6 +850,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // Playback loop handler
+    let auth_loop = auth.clone();
     let player_loop = player.clone();
     let queue_loop = queue.clone();
     let catalogue_loop = catalogue.clone();
@@ -832,10 +901,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let play_track = track.clone();
                         match cast_loop.play_track(&play_track).await {
                             Ok(()) => {
-                                if !request.handoff {
-                                    *playback_error_loop.write().await = None;
+                                if player_loop.pause_generation() == pause_generation
+                                    && cast_loop.is_active()
+                                    && queue_loop.get_current_track().await.as_ref()
+                                        == Some(&play_track)
+                                {
+                                    if !request.handoff {
+                                        *playback_error_loop.write().await = None;
+                                    }
+                                    *now_playing_loop.write().await = Some(play_track);
                                 }
-                                *now_playing_loop.write().await = Some(play_track);
                             }
                             Err(e) => {
                                 error!("Could not cast {}: {e}", track.title);
@@ -855,13 +930,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     // switch to it without a TIDAL or CDN round trip.
                     if player_loop.preloaded_matches(&track) {
                         let _guard = playback_command_lock_loop.lock().await;
-                        if queue_loop.get_current_track().await.as_ref() != Some(&track) {
+                        let active_uid = auth_loop
+                            .session_snapshot()
+                            .await
+                            .map(|s| s.user_id)
+                            .unwrap_or(0);
+                        if active_uid == 0
+                            || queue_loop.get_current_track_for(active_uid).await.as_ref()
+                                != Some(&track)
+                        {
                             continue;
                         }
                         if player_loop.pause_generation() != pause_generation {
                             player_loop.mark_stream_stale();
                             continue;
                         }
+                        player_loop.set_owner_user_id(active_uid);
                         match run_pipeline_op(&player_loop, TRANSPORT_OP_TIMEOUT, |p| {
                             p.play_preloaded()
                         })
@@ -1010,10 +1094,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let play_track = track.clone();
                         match cast_loop.play_track(&play_track).await {
                             Ok(()) => {
-                                if !request.handoff {
-                                    *playback_error_loop.write().await = None;
+                                if player_loop.pause_generation() == pause_generation
+                                    && cast_loop.is_active()
+                                    && queue_loop.get_current_track().await.as_ref()
+                                        == Some(&play_track)
+                                {
+                                    if !request.handoff {
+                                        *playback_error_loop.write().await = None;
+                                    }
+                                    *now_playing_loop.write().await = Some(play_track);
                                 }
-                                *now_playing_loop.write().await = Some(play_track);
                             }
                             Err(e) => {
                                 error!("Could not cast {}: {e}", track.title);
@@ -1029,7 +1119,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
 
                     let _guard = playback_command_lock_loop.lock().await;
-                    if queue_loop.get_current_track().await.as_ref() != Some(&track) {
+                    let active_uid = auth_loop
+                        .session_snapshot()
+                        .await
+                        .map(|s| s.user_id)
+                        .unwrap_or(0);
+                    if active_uid == 0
+                        || queue_loop.get_current_track_for(active_uid).await.as_ref()
+                            != Some(&track)
+                    {
                         info!("Skipping stale playback request for {}", track.title);
                         continue;
                     }
@@ -1041,6 +1139,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         );
                         continue;
                     }
+                    player_loop.set_owner_user_id(active_uid);
                     let play_track = track.clone();
                     if let Err(e) = run_stream_op(&player_loop, STREAM_LOAD_TIMEOUT, move |p| {
                         // Re-check the pause intent for each attempt: a pause
@@ -1254,30 +1353,35 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Flush both files once more on the way out only when a user session is
-    // still active, bound to that account and serialized via `state_io_lock`.
+    // still active and the snapshots belong to that exact account, serialized
+    // via `state_io_lock`.
     if let Some(snap) = auth.session_snapshot().await.filter(|s| s.user_id != 0) {
-        let final_queue = queue.snapshot().await;
-        persist_account_state(
-            &auth,
-            &state_io_lock,
-            &state_dir,
-            "queue.json",
-            snap.generation,
-            snap.user_id,
-            &final_queue,
-        )
-        .await;
-        let final_player = current_player_state_with_cast(&player, &queue, Some(&cast)).await;
-        persist_account_state(
-            &auth,
-            &state_io_lock,
-            &state_dir,
-            "playback.json",
-            snap.generation,
-            snap.user_id,
-            &final_player,
-        )
-        .await;
+        if let Some(final_queue) = queue.snapshot_for(snap.user_id).await {
+            persist_account_state(
+                &auth,
+                &state_io_lock,
+                &state_dir,
+                "queue.json",
+                snap.generation,
+                snap.user_id,
+                &final_queue,
+            )
+            .await;
+        }
+        if let Some(final_player) =
+            current_player_state_with_cast_for(&player, &queue, Some(&cast), snap.user_id).await
+        {
+            persist_account_state(
+                &auth,
+                &state_io_lock,
+                &state_dir,
+                "playback.json",
+                snap.generation,
+                snap.user_id,
+                &final_player,
+            )
+            .await;
+        }
     }
 
     // The final playback.json flush above already carries the playhead for a

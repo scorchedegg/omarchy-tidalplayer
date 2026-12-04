@@ -83,6 +83,7 @@ fn save_last_used(path: &Path, device_id: &str) {
 
 #[derive(Debug, Clone)]
 pub struct CastSnapshot {
+    pub owner_user_id: u64,
     pub device_id: String,
     pub device_name: String,
     /// What the device can output, from its own `ca` capability report. The
@@ -109,6 +110,7 @@ pub struct CastSnapshot {
 }
 
 struct Session {
+    owner_user_id: u64,
     device: CastDevice,
     bridge: Arc<Bridge>,
     token: parking_lot::RwLock<String>,
@@ -124,8 +126,14 @@ struct Session {
 }
 
 impl Session {
-    fn new(device: CastDevice, bridge: Arc<Bridge>, local_volume: f64) -> Self {
+    fn new(
+        owner_user_id: u64,
+        device: CastDevice,
+        bridge: Arc<Bridge>,
+        local_volume: f64,
+    ) -> Self {
         Self {
+            owner_user_id,
             device,
             bridge,
             token: parking_lot::RwLock::new(String::new()),
@@ -447,6 +455,7 @@ impl CastManager {
             .map(|track| track.id.clone())
             .unwrap_or_default();
         Some(CastSnapshot {
+            owner_user_id: session.owner_user_id,
             device_id: session.device.id.clone(),
             device_name: session.device.name.clone(),
             kind: session.device.kind(),
@@ -463,16 +472,27 @@ impl CastManager {
 
     /// Connects to `device_id`, moves the current track onto it and stops the
     /// local pipeline. A failure leaves local playback untouched.
-    pub async fn connect(self: &Arc<Self>, device_id: &str) -> Result<CastDevice, String> {
+    pub async fn connect(
+        self: &Arc<Self>,
+        device_id: &str,
+        owner_user_id: u64,
+    ) -> Result<CastDevice, String> {
+        if owner_user_id == 0 {
+            return Err("Not logged in".to_string());
+        }
         let _lifecycle = self.lifecycle_lock.lock().await;
-        let result = self.connect_unlocked(device_id).await;
+        let result = self.connect_unlocked(device_id, owner_user_id).await;
         if result.is_err() && self.session.read().is_none() {
             self.stop_stream_server().await;
         }
         result
     }
 
-    async fn connect_unlocked(self: &Arc<Self>, device_id: &str) -> Result<CastDevice, String> {
+    async fn connect_unlocked(
+        self: &Arc<Self>,
+        device_id: &str,
+        owner_user_id: u64,
+    ) -> Result<CastDevice, String> {
         let mut device = self
             .devices(false)
             .await
@@ -544,7 +564,7 @@ impl CastManager {
         let level = bridge.volume().unwrap_or_else(|| local_volume.clamp(0.0, 1.0));
         *self.volume.write() = level;
 
-        let session = Session::new(device.clone(), bridge.clone(), local_volume);
+        let session = Session::new(owner_user_id, device.clone(), bridge.clone(), local_volume);
         if let Err(error) = self.ensure_stream_server().await {
             warn!("Cast stream server failed to start: {error}");
             bridge.close();
@@ -587,7 +607,7 @@ impl CastManager {
         handoff: Option<&Handoff>,
         local_position: f64,
     ) -> Result<(), String> {
-        let Some(track) = self.queue.get_current_track().await else {
+        let Some(track) = self.queue.get_current_track_for(session.owner_user_id).await else {
             return Ok(());
         };
         let offset = session_offset(handoff, &track, local_position);
