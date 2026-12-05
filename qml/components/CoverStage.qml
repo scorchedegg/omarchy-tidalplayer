@@ -388,18 +388,23 @@ Item {
       : ""
   }
 
+  function cycleEffect(step) {
+    var n = root.effects.length
+    if (n <= 0) return
+    var delta = step === undefined ? 1 : step
+    var next = ((root.safeIndex + delta) % n + n) % n
+    root.effectCycled(next)
+    modePill.label = root.effects[next].label
+    modePill.shown = true
+    pillTimer.restart()
+  }
+
   // Click target to cycle effects.
   MouseArea {
     id: clickArea
     anchors.fill: parent
     cursorShape: Qt.PointingHandCursor
-    onClicked: {
-      var next = (root.safeIndex + 1) % root.effects.length
-      root.effectCycled(next)
-      modePill.label = root.effects[next].label
-      modePill.shown = true
-      pillTimer.restart()
-    }
+    onClicked: root.cycleEffect(1)
   }
 
   // Brief frosted pill naming the newly chosen effect on click only.

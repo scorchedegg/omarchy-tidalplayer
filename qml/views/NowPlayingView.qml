@@ -29,6 +29,11 @@ Item {
   property bool pickerOpen: false
   property bool videoActive: true
 
+  function cycleCoverEffect(step) {
+    if (root.lyricsActive || !coverStage) return
+    coverStage.cycleEffect(step === undefined ? 1 : step)
+  }
+
   // The play/pause tooltip must not rise just because the button's state
   // flipped under a resting pointer (a click or a Space press): it would cover
   // the quality line above the transport. Suppressing it leaves it down until

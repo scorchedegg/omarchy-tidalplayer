@@ -644,6 +644,10 @@ Item {
       return
     }
     if (text === "y" || text === "Y") { root.toggleLyrics(); return }
+    if (text === "v" || text === "V") {
+      if (root.currentFace === "nowPlaying" && npView) npView.cycleCoverEffect(text === "V" ? -1 : 1)
+      return
+    }
     if (text === "a") { root.handleAdd(); return }
     if (text === "A") { root.handleRemove(); return }
     if (text === "S") { root.handleShare(); return }
