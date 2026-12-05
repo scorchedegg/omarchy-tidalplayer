@@ -19,7 +19,8 @@ use crate::auth::AuthManager;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use tokio::sync::Mutex;
+use std::sync::Arc;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{info, warn};
 
 pub const ACCOUNT_STATE_FILES: &[&str] = &[
@@ -197,9 +198,13 @@ pub fn load_account_state<T: DeserializeOwned>(
 /// Persists `value` wrapped in [`AccountBoundState`] under `state_io_lock`,
 /// aborting without touching disk if the active auth session no longer matches
 /// `(expected_generation, expected_user_id)` when the lock is acquired.
+///
+/// The [`OwnedMutexGuard`] is moved into the blocking disk-write closure so
+/// aborting or dropping the caller's future cannot release `state_io_lock`
+/// while the underlying `spawn_blocking` write is still in flight.
 pub async fn persist_account_state<T: Serialize>(
     auth: &AuthManager,
-    state_io_lock: &Mutex<()>,
+    state_io_lock: &Arc<Mutex<()>>,
     dir: &Path,
     filename: &str,
     expected_generation: u64,
@@ -218,7 +223,7 @@ pub async fn persist_account_state<T: Serialize>(
         return false;
     };
 
-    let _io_guard = state_io_lock.lock().await;
+    let io_guard = state_io_lock.clone().lock_owned().await;
     let current = auth.session_snapshot().await;
     if current
         .as_ref()
@@ -228,12 +233,29 @@ pub async fn persist_account_state<T: Serialize>(
     }
 
     let path = dir.join(filename);
-    write_private_atomic(path, bytes).await
+    write_private_atomic(path, bytes, io_guard).await
 }
 
-async fn write_private_atomic(path: std::path::PathBuf, bytes: Vec<u8>) -> bool {
-    let result = tokio::task::spawn_blocking(move || write_private_atomic_sync(&path, &bytes, false))
-        .await;
+async fn write_private_atomic(
+    path: std::path::PathBuf,
+    bytes: Vec<u8>,
+    io_guard: OwnedMutexGuard<()>,
+) -> bool {
+    run_blocking_write_under_guard(io_guard, move || {
+        write_private_atomic_sync(&path, &bytes, false)
+    })
+    .await
+}
+
+async fn run_blocking_write_under_guard<F>(io_guard: OwnedMutexGuard<()>, write_fn: F) -> bool
+where
+    F: FnOnce() -> std::io::Result<()> + Send + 'static,
+{
+    let result = tokio::task::spawn_blocking(move || {
+        let _io_guard = io_guard;
+        write_fn()
+    })
+    .await;
 
     match result {
         Ok(Ok(())) => true,
@@ -333,7 +355,7 @@ mod tests {
     async fn persist_and_load_enforces_account_ownership_and_drops_legacy_files() {
         let dir = test_dir("ownership");
         let auth = AuthManager::new_for_test(tokens_for(1001, 1));
-        let lock = Mutex::new(());
+        let lock = Arc::new(Mutex::new(()));
 
         let saved = persist_account_state(
             &auth,
@@ -460,7 +482,7 @@ mod tests {
         let dir = test_dir("prune-foreign");
         let auth_a = AuthManager::new_for_test(tokens_for(1001, 1));
         let auth_b = AuthManager::new_for_test(tokens_for(2002, 2));
-        let lock = Mutex::new(());
+        let lock = Arc::new(Mutex::new(()));
 
         assert!(
             persist_account_state(&auth_a, &lock, &dir, "recent_remote.json", 1, 1001, &"a")
@@ -497,7 +519,7 @@ mod tests {
         symlink(&victim, &legacy_tmp).unwrap();
 
         let auth = AuthManager::new_for_test(tokens_for(1001, 1));
-        let lock = Mutex::new(());
+        let lock = Arc::new(Mutex::new(()));
         let saved = persist_account_state(
             &auth,
             &lock,
@@ -552,6 +574,74 @@ mod tests {
             leftover_tmps.is_empty(),
             "failed rename must remove its staging file"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn aborting_persist_keeps_io_lock_until_blocking_write_completes() {
+        let dir = test_dir("abort-keeps-lock");
+        let auth = Arc::new(AuthManager::new_for_test(tokens_for(1001, 1)));
+        let lock = Arc::new(Mutex::new(()));
+        let path = dir.join("queue.json");
+        let stale_bytes = serde_json::to_vec(&AccountBoundState {
+            user_id: 1001,
+            data: "stale-snapshot",
+        })
+        .unwrap();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let lock_worker = lock.clone();
+        let path_worker = path.clone();
+        let aborted_writer = tokio::spawn(async move {
+            let guard = lock_worker.lock_owned().await;
+            run_blocking_write_under_guard(guard, move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                write_private_atomic_sync(&path_worker, &stale_bytes, false)
+            })
+            .await
+        });
+
+        started_rx.await.unwrap();
+
+        // Abort the async persistence task while its blocking disk write is
+        // still in progress, matching shutdown aborting a background task.
+        aborted_writer.abort();
+        let _ = aborted_writer.await;
+
+        // The lock must stay held by the in-flight blocking write.
+        assert!(
+            lock.try_lock().is_err(),
+            "state_io_lock must remain held until the blocking write exits"
+        );
+
+        // A final flush started now must wait for the in-flight blocking write
+        // to finish rather than racing with it and being overwritten.
+        let auth_final = auth.clone();
+        let lock_final = lock.clone();
+        let dir_final = dir.clone();
+        let final_flush = tokio::spawn(async move {
+            persist_account_state(
+                &auth_final,
+                &lock_final,
+                &dir_final,
+                "queue.json",
+                1,
+                1001,
+                &"final-snapshot",
+            )
+            .await
+        });
+
+        // Unblock the stale write; it must finish before the final flush writes.
+        release_tx.send(()).unwrap();
+        assert!(final_flush.await.unwrap());
+
+        let loaded: Option<String> = load_account_state(&dir, "queue.json", 1001);
+        assert_eq!(loaded.as_deref(), Some("final-snapshot"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

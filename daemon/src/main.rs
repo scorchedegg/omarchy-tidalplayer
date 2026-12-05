@@ -580,6 +580,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // `queue.json` is the static list: it is written only when the list or its
     // order changes, serialized against logout via `state_io_lock` and bound to
     // the active account.
+    let (persist_shutdown_tx, mut queue_shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut playback_shutdown_rx = persist_shutdown_tx.subscribe();
     let persist_queue = queue.clone();
     let persist_queue_auth = auth.clone();
     let persist_queue_io_lock = state_io_lock.clone();
@@ -588,7 +590,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            ticker.tick().await;
+            if *queue_shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = queue_shutdown_rx.changed() => break,
+                _ = ticker.tick() => {}
+            }
             let Some(snap) = persist_queue_auth
                 .session_snapshot()
                 .await
@@ -628,7 +637,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_written: Option<(u64, u64, PersistedPlayerState)> = None;
         loop {
-            ticker.tick().await;
+            if *playback_shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = playback_shutdown_rx.changed() => break,
+                _ = ticker.tick() => {}
+            }
             let Some(snap) = persist_playback_auth
                 .session_snapshot()
                 .await
@@ -1476,11 +1492,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     rpc::remove_socket();
 
     // Stop the background persistence and sync tasks before the final flush so
-    // they cannot race with shutdown state writes.
+    // they cannot race with shutdown state writes. Signal the persistence
+    // workers cooperatively so any in-flight blocking disk write completes
+    // before the final snapshot is written.
+    let _ = persist_shutdown_tx.send(true);
     play_tracker_task.abort();
     recent_sync_task.abort();
-    queue_persist_task.abort();
-    playback_persist_task.abort();
     let _ = play_tracker_task.await;
     let _ = recent_sync_task.await;
     let _ = queue_persist_task.await;
