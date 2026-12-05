@@ -118,7 +118,8 @@ jobs:
           python3 tests/check-js-imports.py .
           node --test tests/js.test.mjs
           sh -n bin/omarchy-tidalplayer
-          bash -n scripts/build-daemon.sh scripts/build-shaders.sh scripts/uninstall.sh
+          bash -n scripts/build-daemon.sh scripts/build-shaders.sh scripts/uninstall.sh tests/uninstall.test.sh
+          bash tests/uninstall.test.sh
 
       - name: Generate SHA256SUMS
         run: |
