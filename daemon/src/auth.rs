@@ -774,9 +774,11 @@ impl AuthManager {
                 ..SessionTokens::default()
             };
         }
-        let tmp = file.with_extension("json.tmp");
         let _ = tokio::fs::remove_file(&file).await;
-        let _ = tokio::fs::remove_file(&tmp).await;
+        if let (Some(parent), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str()))
+        {
+            crate::state_store::remove_staging_files_for(parent, name);
+        }
         info!("Logged out of TIDAL");
     }
 }
@@ -905,22 +907,8 @@ async fn commit_pkce_session(
 }
 
 async fn save_session_json_to(file: PathBuf, json: String) {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-    let tmp = file.with_extension("json.tmp");
-    let write_result = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        let mut handle = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        handle.write_all(json.as_bytes())?;
-        handle.sync_all()?;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        std::fs::rename(&tmp, &file)?;
-        Ok(())
+    let write_result = tokio::task::spawn_blocking(move || {
+        crate::state_store::write_private_atomic_sync(&file, json.as_bytes(), true)
     })
     .await;
 

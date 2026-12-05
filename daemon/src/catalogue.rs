@@ -858,7 +858,7 @@ impl CatalogueManager {
             );
         }
         let mpd_path = manifest_dir.join(format!("manifest-{safe_file_id}.mpd"));
-        std::fs::write(&mpd_path, &manifest_str)
+        crate::state_store::write_private_atomic_sync(&mpd_path, manifest_str.as_bytes(), false)
             .map_err(|e| format!("Failed to write MPD manifest file: {e}"))?;
         let stream_url = format!("file://{}", mpd_path.display());
 

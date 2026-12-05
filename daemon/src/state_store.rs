@@ -41,6 +41,105 @@ struct OwnerHeader {
     user_id: u64,
 }
 
+/// Removes any legacy `<filename>.tmp` or leftover `.{filename}.*.tmp` staging
+/// files in `dir` without following symlinks (`unlink` acts on the link itself).
+pub fn remove_staging_files_for(dir: &Path, filename: &str) {
+    let path = dir.join(filename);
+    let legacy_tmp = path.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&legacy_tmp);
+
+    let prefix = format!(".{filename}.");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with(&prefix) && name_str.ends_with(".tmp") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Atomically writes `bytes` to `path` via an unpredictable, exclusively
+/// created staging file in the same directory with `0600` permissions set
+/// directly through the open file handle (`fchmod`), then renames it into place.
+pub fn write_private_atomic_sync(
+    path: &Path,
+    bytes: &[u8],
+    sync_all: bool,
+) -> std::io::Result<()> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use std::fmt::Write as _;
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target path has no parent directory",
+        )
+    })?;
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state");
+    let rng = SystemRandom::new();
+
+    let (tmp_path, mut handle) = {
+        let mut attempts = 0;
+        loop {
+            let mut nonce = [0u8; 16];
+            rng.fill(&mut nonce).map_err(|_| {
+                std::io::Error::other("system CSPRNG unavailable for staging file name")
+            })?;
+            let mut hex = String::with_capacity(32);
+            for b in nonce {
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            let candidate = parent.join(format!(".{base_name}.{}.{hex}.tmp", std::process::id()));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            match opts.open(&candidate) {
+                Ok(file) => break (candidate, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 16 => {
+                    attempts += 1;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    };
+
+    let write_res: std::io::Result<()> = (|| {
+        #[cfg(unix)]
+        handle.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        handle.write_all(bytes)?;
+        if sync_all {
+            handle.sync_all()?;
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        drop(handle);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    drop(handle);
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Loads a per-account state file only if `expected_user_id != 0` and the file
 /// on disk is a valid [`AccountBoundState`] owned by that exact `user_id`.
 ///
@@ -53,8 +152,7 @@ pub fn load_account_state<T: DeserializeOwned>(
     expected_user_id: u64,
 ) -> Option<T> {
     let path = dir.join(filename);
-    let tmp = path.with_extension("json.tmp");
-    let _ = std::fs::remove_file(&tmp);
+    remove_staging_files_for(dir, filename);
 
     if !path.exists() {
         return None;
@@ -130,35 +228,12 @@ pub async fn persist_account_state<T: Serialize>(
     }
 
     let path = dir.join(filename);
-    let tmp = path.with_extension("json.tmp");
-    write_private_atomic(tmp, path, bytes).await
+    write_private_atomic(path, bytes).await
 }
 
-async fn write_private_atomic(
-    tmp: std::path::PathBuf,
-    path: std::path::PathBuf,
-    bytes: Vec<u8>,
-) -> bool {
-    let result = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        use std::io::Write;
-        #[cfg(unix)]
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).truncate(true).write(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        let mut handle = opts.open(&tmp)?;
-        handle.write_all(&bytes)?;
-        #[cfg(unix)]
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        if let Err(e) = std::fs::rename(&tmp, &path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        Ok(())
-    })
-    .await;
+async fn write_private_atomic(path: std::path::PathBuf, bytes: Vec<u8>) -> bool {
+    let result = tokio::task::spawn_blocking(move || write_private_atomic_sync(&path, &bytes, false))
+        .await;
 
     match result {
         Ok(Ok(())) => true,
@@ -173,7 +248,7 @@ async fn write_private_atomic(
     }
 }
 
-/// Removes all persisted per-account state files (and any `.json.tmp` staging
+/// Removes all persisted per-account state files (and any leftover staging
 /// files) while holding `state_io_lock`. Call after `auth.logout()` has
 /// advanced the session generation so any concurrent writer waiting on
 /// `state_io_lock` observes the bumped generation and aborts.
@@ -181,20 +256,18 @@ pub async fn clear_account_state_files(state_io_lock: &Mutex<()>, dir: &Path) {
     let _io_guard = state_io_lock.lock().await;
     for name in ACCOUNT_STATE_FILES {
         let path = dir.join(name);
-        let tmp = path.with_extension("json.tmp");
         let _ = tokio::fs::remove_file(&path).await;
-        let _ = tokio::fs::remove_file(&tmp).await;
+        remove_staging_files_for(dir, name);
     }
 }
 
-/// Removes one per-account state file (and its `.json.tmp` sibling) under
+/// Removes one per-account state file (and any leftover staging siblings) under
 /// `state_io_lock`.
 pub async fn clear_account_state_file(state_io_lock: &Mutex<()>, dir: &Path, filename: &str) {
     let _io_guard = state_io_lock.lock().await;
     let path = dir.join(filename);
-    let tmp = path.with_extension("json.tmp");
     let _ = tokio::fs::remove_file(&path).await;
-    let _ = tokio::fs::remove_file(&tmp).await;
+    remove_staging_files_for(dir, filename);
 }
 
 /// Removes any persisted state files on disk not owned by `active_user_id`
@@ -208,8 +281,7 @@ pub async fn prune_foreign_account_state_files(
     let _io_guard = state_io_lock.lock().await;
     for name in ACCOUNT_STATE_FILES {
         let path = dir.join(name);
-        let tmp = path.with_extension("json.tmp");
-        let _ = tokio::fs::remove_file(&tmp).await;
+        remove_staging_files_for(dir, name);
         if !path.exists() {
             continue;
         }
@@ -405,6 +477,81 @@ mod tests {
         assert!(!dir.join("recent_remote.json").exists());
         assert!(!dir.join("queue.json").exists());
         assert!(dir.join("recent_searches.json").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_private_atomic_ignores_preexisting_legacy_tmp_symlink_and_preserves_target() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = test_dir("symlink-safety");
+        let victim_dir = test_dir("symlink-victim");
+        let victim = victim_dir.join("outside.txt");
+        std::fs::write(&victim, b"untouched-content").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Plant a symlink at the old predictable `.json.tmp` staging path.
+        let legacy_tmp = dir.join("queue.json.tmp");
+        symlink(&victim, &legacy_tmp).unwrap();
+
+        let auth = AuthManager::new_for_test(tokens_for(1001, 1));
+        let lock = Mutex::new(());
+        let saved = persist_account_state(
+            &auth,
+            &lock,
+            &dir,
+            "queue.json",
+            1,
+            1001,
+            &vec!["track-1".to_string()],
+        )
+        .await;
+        assert!(saved);
+
+        // Victim outside the state dir must keep both its contents and mode.
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched-content");
+        let victim_mode = std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
+        assert_eq!(victim_mode, 0o644);
+
+        // Persisted state file must be private (0600) and no random `.tmp` files left behind.
+        let target = dir.join("queue.json");
+        let target_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(target_mode, 0o600);
+        let leaked_tmps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name();
+                let s = n.to_string_lossy();
+                s.starts_with(".queue.json.") && s.ends_with(".tmp")
+            })
+            .collect();
+        assert!(leaked_tmps.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&victim_dir);
+    }
+
+    #[test]
+    fn write_private_atomic_sync_cleans_up_staging_file_on_rename_error() {
+        let dir = test_dir("rename-error");
+        let target_dir = dir.join("queue.json");
+        std::fs::create_dir(&target_dir).unwrap();
+
+        let err = write_private_atomic_sync(&target_dir, b"payload", false);
+        assert!(err.is_err());
+
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "failed rename must remove its staging file"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

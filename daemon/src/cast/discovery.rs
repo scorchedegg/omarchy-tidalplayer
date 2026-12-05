@@ -192,9 +192,7 @@ impl DeviceCache {
         let Ok(content) = serde_json::to_vec(&saved) else {
             return;
         };
-        let tmp = path.with_extension("json.tmp");
-        if let Err(error) = std::fs::write(&tmp, content).and_then(|_| std::fs::rename(&tmp, path))
-        {
+        if let Err(error) = crate::state_store::write_private_atomic_sync(path, &content, false) {
             warn!("Could not persist the cast device cache: {error}");
         }
     }

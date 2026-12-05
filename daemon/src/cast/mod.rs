@@ -75,8 +75,7 @@ fn save_last_used(path: &Path, device_id: &str) {
     }) else {
         return;
     };
-    let tmp = path.with_extension("json.tmp");
-    if let Err(error) = std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, path)) {
+    if let Err(error) = crate::state_store::write_private_atomic_sync(path, &data, false) {
         warn!("Could not remember the last cast device: {error}");
     }
 }
@@ -84,6 +83,7 @@ fn save_last_used(path: &Path, device_id: &str) {
 #[derive(Debug, Clone)]
 pub struct CastSnapshot {
     pub owner_user_id: u64,
+    pub auth_generation: u64,
     pub device_id: String,
     pub device_name: String,
     /// What the device can output, from its own `ca` capability report. The
@@ -111,6 +111,7 @@ pub struct CastSnapshot {
 
 struct Session {
     owner_user_id: u64,
+    auth_generation: AtomicU64,
     device: CastDevice,
     bridge: Arc<Bridge>,
     token: parking_lot::RwLock<String>,
@@ -128,12 +129,14 @@ struct Session {
 impl Session {
     fn new(
         owner_user_id: u64,
+        auth_generation: u64,
         device: CastDevice,
         bridge: Arc<Bridge>,
         local_volume: f64,
     ) -> Self {
         Self {
             owner_user_id,
+            auth_generation: AtomicU64::new(auth_generation),
             device,
             bridge,
             token: parking_lot::RwLock::new(String::new()),
@@ -228,6 +231,7 @@ pub struct CastManager {
     /// Serialises session lifecycle transitions (`connect`/`disconnect`/`suspend`/`recover`)
     /// so concurrent connects cannot leak an orphaned bridge or manifest token.
     lifecycle_lock: tokio::sync::Mutex<()>,
+    auth: Arc<AuthManager>,
     player: Arc<MpvPlayer>,
     queue: Arc<QueueManager>,
     catalogue: Arc<CatalogueManager>,
@@ -252,6 +256,7 @@ pub struct CastManager {
 
 impl CastManager {
     pub async fn start(
+        auth: Arc<AuthManager>,
         player: Arc<MpvPlayer>,
         queue: Arc<QueueManager>,
         catalogue: Arc<CatalogueManager>,
@@ -266,6 +271,7 @@ impl CastManager {
             discovery,
             session: parking_lot::RwLock::new(None),
             lifecycle_lock: tokio::sync::Mutex::new(()),
+            auth,
             player,
             queue,
             catalogue,
@@ -374,8 +380,97 @@ impl CastManager {
         )
     }
 
+    async fn session_matches(&self, expected_generation: u64, expected_user_id: u64) -> bool {
+        expected_user_id != 0
+            && self.auth.session_snapshot().await.is_some_and(|snap| {
+                snap.generation == expected_generation && snap.user_id == expected_user_id
+            })
+    }
+
+    fn is_current_session(&self, session: &Arc<Session>) -> bool {
+        self.session
+            .read()
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, session))
+    }
+
+    fn session_matches_owner(
+        session: &Session,
+        expected_generation: u64,
+        owner_user_id: u64,
+    ) -> bool {
+        owner_user_id != 0
+            && session.owner_user_id == owner_user_id
+            && session.auth_generation.load(Ordering::SeqCst) == expected_generation
+    }
+
+    /// Returns the active session only if it belongs to the currently active
+    /// auth session (checked synchronously via `try_read` on `auth.tokens`).
+    /// Used by synchronous MPRIS callbacks so a transitioning or foreign
+    /// session can never be driven.
+    fn active_session_for_current_auth(&self) -> Option<Arc<Session>> {
+        let tokens = self.auth.tokens.try_read().ok()?;
+        if tokens.access_token.is_empty() || tokens.user_id == 0 {
+            return None;
+        }
+        let session = self.session.read().clone()?;
+        Self::session_matches_owner(&session, tokens.generation, tokens.user_id).then_some(session)
+    }
+
+    /// Atomically verifies `auth.tokens` still matches `(expected_generation,
+    /// owner_user_id)` and publishes `session` while holding `auth.tokens.read()`.
+    async fn publish_session_if_current(
+        &self,
+        session: Arc<Session>,
+        expected_generation: u64,
+        owner_user_id: u64,
+    ) -> bool {
+        if owner_user_id == 0 {
+            return false;
+        }
+        let tokens = self.auth.tokens.read().await;
+        if tokens.access_token.is_empty()
+            || tokens.generation != expected_generation
+            || tokens.user_id != owner_user_id
+        {
+            return false;
+        }
+        *self.session.write() = Some(session);
+        true
+    }
+
+    pub fn is_active_for(&self, expected_generation: u64, owner_user_id: u64) -> bool {
+        self.session
+            .read()
+            .as_ref()
+            .is_some_and(|s| Self::session_matches_owner(s, expected_generation, owner_user_id))
+    }
+
+    pub fn snapshot_for(&self, expected_generation: u64, owner_user_id: u64) -> Option<CastSnapshot> {
+        self.snapshot().filter(|s| {
+            owner_user_id != 0
+                && s.owner_user_id == owner_user_id
+                && s.auth_generation == expected_generation
+        })
+    }
+
+    /// Updates a preserved same-account session's `auth_generation` after a
+    /// direct same-account PKCE re-login. Never adopts a foreign receiver.
+    pub fn adopt_auth_generation(&self, owner_user_id: u64, new_generation: u64) {
+        if owner_user_id == 0 {
+            return;
+        }
+        if let Some(session) = self.session.read().as_ref() {
+            if session.owner_user_id == owner_user_id {
+                session
+                    .auth_generation
+                    .store(new_generation, Ordering::SeqCst);
+            }
+        }
+    }
+
     pub fn is_active(&self) -> bool {
-        self.session.read().is_some()
+        self.active_session_for_current_auth().is_some()
     }
 
     pub fn shutdown(&self) {
@@ -456,6 +551,7 @@ impl CastManager {
             .unwrap_or_default();
         Some(CastSnapshot {
             owner_user_id: session.owner_user_id,
+            auth_generation: session.auth_generation.load(Ordering::SeqCst),
             device_id: session.device.id.clone(),
             device_name: session.device.name.clone(),
             kind: session.device.kind(),
@@ -471,17 +567,21 @@ impl CastManager {
     }
 
     /// Connects to `device_id`, moves the current track onto it and stops the
-    /// local pipeline. A failure leaves local playback untouched.
+    /// local pipeline. A failure or session transition leaves local playback
+    /// untouched and never attaches a stale receiver to a different account.
     pub async fn connect(
         self: &Arc<Self>,
         device_id: &str,
+        expected_generation: u64,
         owner_user_id: u64,
     ) -> Result<CastDevice, String> {
         if owner_user_id == 0 {
             return Err("Not logged in".to_string());
         }
         let _lifecycle = self.lifecycle_lock.lock().await;
-        let result = self.connect_unlocked(device_id, owner_user_id).await;
+        let result = self
+            .connect_unlocked(device_id, expected_generation, owner_user_id)
+            .await;
         if result.is_err() && self.session.read().is_none() {
             self.stop_stream_server().await;
         }
@@ -491,8 +591,12 @@ impl CastManager {
     async fn connect_unlocked(
         self: &Arc<Self>,
         device_id: &str,
+        expected_generation: u64,
         owner_user_id: u64,
     ) -> Result<CastDevice, String> {
+        if !self.session_matches(expected_generation, owner_user_id).await {
+            return Err("Session changed; cast connection cancelled".to_string());
+        }
         let mut device = self
             .devices(false)
             .await
@@ -509,6 +613,10 @@ impl CastManager {
         }
         let mut device =
             device.ok_or_else(|| "that cast device is no longer on the network".to_string())?;
+
+        if !self.session_matches(expected_generation, owner_user_id).await {
+            return Err("Session changed; cast connection cancelled".to_string());
+        }
 
         // When reconnecting to the same device, tear down first so the single
         // receiver app isn't raced. When switching to a different device, keep
@@ -554,6 +662,11 @@ impl CastManager {
             return Err(error);
         }
 
+        if !self.session_matches(expected_generation, owner_user_id).await {
+            bridge.close();
+            return Err("Session changed; cast connection cancelled".to_string());
+        }
+
         // Now that the new receiver is live, capture the outgoing session's
         // playhead and preserve the original local volume when switching.
         let outgoing_local_volume = self.session.read().as_ref().map(|s| s.local_volume);
@@ -564,29 +677,67 @@ impl CastManager {
         let level = bridge.volume().unwrap_or_else(|| local_volume.clamp(0.0, 1.0));
         *self.volume.write() = level;
 
-        let session = Session::new(owner_user_id, device.clone(), bridge.clone(), local_volume);
+        let session = Arc::new(Session::new(
+            owner_user_id,
+            expected_generation,
+            device.clone(),
+            bridge.clone(),
+            local_volume,
+        ));
         if let Err(error) = self.ensure_stream_server().await {
             warn!("Cast stream server failed to start: {error}");
             bridge.close();
             return Err(error);
         }
-        let local_position = if self.player.get_state() == PlaybackState::Stopped {
+        let local_position = if self.player.owner_user_id() != owner_user_id
+            || self.player.get_state() == PlaybackState::Stopped
+        {
             0.0
         } else {
             self.player.get_position()
         };
         if let Err(error) = self
-            .prepare_session(&session, handoff.as_ref(), local_position)
+            .prepare_session(
+                &session,
+                expected_generation,
+                handoff.as_ref(),
+                local_position,
+            )
             .await
         {
             warn!("Cast connect to {} failed: {error}", device.name);
+            let token = std::mem::take(&mut *session.token.write());
+            if !token.is_empty() {
+                let server = self.streams.read().clone();
+                if let Some(server) = server {
+                    server.remove(&token).await;
+                }
+            }
             bridge.close();
             return Err(error);
         }
 
+        // Atomically revalidate the active session against `auth.tokens` before
+        // publishing so a stale connect can never attach after logout/sign-in.
+        if !self
+            .publish_session_if_current(Arc::clone(&session), expected_generation, owner_user_id)
+            .await
+        {
+            let token = std::mem::take(&mut *session.token.write());
+            if !token.is_empty() {
+                let server = self.streams.read().clone();
+                if let Some(server) = server {
+                    server.remove(&token).await;
+                }
+            }
+            bridge.close();
+            return Err("Session changed; cast connection cancelled".to_string());
+        }
+
         // The device has the stream; only now silence the local output.
-        let _ = self.player.stop_internal();
-        *self.session.write() = Some(Arc::new(session));
+        if self.player.owner_user_id() == owner_user_id {
+            let _ = self.player.stop_internal();
+        }
         self.remember_last_used(&device);
         info!("Casting to {} ({})", device.name, device.host);
         Ok(device)
@@ -603,10 +754,17 @@ impl CastManager {
 
     async fn prepare_session(
         &self,
-        session: &Session,
+        session: &Arc<Session>,
+        expected_generation: u64,
         handoff: Option<&Handoff>,
         local_position: f64,
     ) -> Result<(), String> {
+        if !self
+            .session_matches(expected_generation, session.owner_user_id)
+            .await
+        {
+            return Err("Session changed; cast connection cancelled".to_string());
+        }
         let Some(track) = self.queue.get_current_track_for(session.owner_user_id).await else {
             return Ok(());
         };
@@ -616,7 +774,15 @@ impl CastManager {
         } else {
             offset
         };
-        self.load_into(session, &track, offset).await
+        self.load_into(
+            session,
+            expected_generation,
+            session.owner_user_id,
+            &track,
+            offset,
+            false,
+        )
+        .await
     }
 
     /// Serves the track's DASH manifest and hands its URL to the receiver. The
@@ -624,9 +790,12 @@ impl CastManager {
     /// device owns the timeline.
     async fn load_into(
         &self,
-        session: &Session,
+        session: &Arc<Session>,
+        expected_generation: u64,
+        expected_user_id: u64,
         track: &TrackItem,
         start_at: f64,
+        require_published: bool,
     ) -> Result<(), String> {
         // Freeze the playhead from the moment the hand-off begins. The
         // manifest fetch below plus the receiver's own start-up take long
@@ -635,7 +804,17 @@ impl CastManager {
         // the receiver answers `IDLE` until the new manifest is accepted, and
         // a track change must not flicker through Stopped in the panel.
         session.bridge.mark_loading(start_at);
-        match self.load_into_loaded(session, track, start_at).await {
+        match self
+            .load_into_loaded(
+                session,
+                expected_generation,
+                expected_user_id,
+                track,
+                start_at,
+                require_published,
+            )
+            .await
+        {
             Ok(()) => {
                 self.position_generation.fetch_add(1, Ordering::SeqCst);
                 Ok(())
@@ -658,16 +837,32 @@ impl CastManager {
 
     async fn load_into_loaded(
         &self,
-        session: &Session,
+        session: &Arc<Session>,
+        expected_generation: u64,
+        expected_user_id: u64,
         track: &TrackItem,
         start_at: f64,
+        require_published: bool,
     ) -> Result<(), String> {
+        if !Self::session_matches_owner(session, expected_generation, expected_user_id)
+            || !self.session_matches(expected_generation, expected_user_id).await
+            || (require_published && !self.is_current_session(session))
+        {
+            return Err("Session changed; cast load aborted".to_string());
+        }
         let server = self
             .streams
             .read()
             .clone()
             .ok_or_else(|| "the cast stream server is not running".to_string())?;
         let (manifest, format) = self.catalogue.get_cast_manifest(&track.id).await?;
+
+        if !Self::session_matches_owner(session, expected_generation, expected_user_id)
+            || !self.session_matches(expected_generation, expected_user_id).await
+            || (require_published && !self.is_current_session(session))
+        {
+            return Err("Session changed; cast load aborted".to_string());
+        }
 
         let token = server.register(manifest).await;
         let url = stream_url_for(session, &server, &token);
@@ -701,9 +896,13 @@ impl CastManager {
         if !previous.is_empty() {
             server.remove(&previous).await;
         }
-        // If teardown ran while `bridge.load()` was awaiting, don't leak the
-        // new token on an orphaned session.
-        if !session.bridge.is_alive() {
+        // If teardown or an account transition ran while `bridge.load()` was
+        // awaiting, don't leak the new token on an orphaned or stale session.
+        if !session.bridge.is_alive()
+            || !Self::session_matches_owner(session, expected_generation, expected_user_id)
+            || !self.session_matches(expected_generation, expected_user_id).await
+            || (require_published && !self.is_current_session(session))
+        {
             server.remove(&token).await;
             return Err("the cast device connection is closed".to_string());
         }
@@ -718,14 +917,32 @@ impl CastManager {
         Ok(())
     }
 
-    /// A new track arrived while casting. The playback loop passes the stream
-    /// it already fetched for local playback; casting re-reads the manifest so
-    /// the device gets one it can pull segments from.
-    pub async fn play_track(&self, track: &TrackItem) -> Result<(), String> {
+    /// A new track arrived while casting. Revalidates both the active auth
+    /// session and the published receiver's owner before loading the track.
+    pub async fn play_track_for(
+        &self,
+        expected_generation: u64,
+        expected_user_id: u64,
+        track: &TrackItem,
+    ) -> Result<(), String> {
+        if !self.session_matches(expected_generation, expected_user_id).await {
+            return Err("Session changed; refusing to cast track".to_string());
+        }
         let Some(session) = self.session.read().clone() else {
             return Ok(());
         };
-        self.load_into(&session, track, 0.0).await
+        if !Self::session_matches_owner(&session, expected_generation, expected_user_id) {
+            return Err("Cast session does not belong to the active account".to_string());
+        }
+        self.load_into(
+            &session,
+            expected_generation,
+            expected_user_id,
+            track,
+            0.0,
+            true,
+        )
+        .await
     }
 
     /// Stops casting and hands playback back to the local pipeline.
@@ -838,33 +1055,40 @@ impl CastManager {
             Handback::FollowDevice => Some(state == PlaybackState::Playing),
         };
         if let Some(resume) = resume {
+            // Only hand playback back to local mpv if the cast session still
+            // belongs to the active auth session (a drop racing logout or
+            // account switch must not park/resume the outgoing account's track).
+            let session_gen = session.auth_generation.load(Ordering::SeqCst);
+            let still_active_owner = self
+                .session_matches(session_gen, session.owner_user_id)
+                .await;
             // Casting adopted the device's own level; hand the speakers back
             // at the level this machine was on before the session started.
             self.player.set_volume(session.local_volume);
             *self.volume.write() = session.local_volume;
-            if let Some(track) = track.clone() {
-                if resume {
-                    self.player.resume_local_at(&track, position);
-                } else {
-                    // A session that was paused, stopped or dropped hands the
-                    // track back parked: ending the cast must not start the
-                    // song on this machine.
-                    self.player.park_local_at(&track, position);
+            if still_active_owner {
+                if let Some(track) = track.clone() {
+                    self.player.set_owner_user_id(session.owner_user_id);
+                    if resume {
+                        self.player.resume_local_at(&track, position);
+                    } else {
+                        // A session that was paused, stopped or dropped hands the
+                        // track back parked: ending the cast must not start the
+                        // song on this machine.
+                        self.player.park_local_at(&track, position);
+                    }
+                    let _ = self.play_tx.send(QueuedPlay::for_handoff(
+                        track,
+                        self.player.pause_generation(),
+                    ));
                 }
-                let _ = self.play_tx.send(QueuedPlay::for_handoff(
-                    track,
-                    self.player.pause_generation(),
-                ));
             }
         }
         info!("Stopped casting");
         track.map(|track| Handoff { track, position })
     }
 
-    pub fn play(self: &Arc<Self>) {
-        let Some(session) = self.session.read().clone() else {
-            return;
-        };
+    fn play_session(self: &Arc<Self>, session: Arc<Session>) {
         if !session.bridge.is_alive() {
             // The connection died without the drop being handled yet. The
             // user asked for playback: hand it back to this machine and
@@ -880,12 +1104,25 @@ impl CastManager {
             // again (relaunching Default Media Receiver if needed). Prefer the
             // queue's current track so a skip that landed while the receiver
             // was down plays that track rather than reverting to an older one.
+            let expected_generation = session.auth_generation.load(Ordering::SeqCst);
+            let expected_user_id = session.owner_user_id;
             let at = session.bridge.media.read().position;
             let session_track = session.track.read().clone();
             session.bridge.mark_loading(at);
             let manager = Arc::clone(self);
             tokio::spawn(async move {
-                let current_queue_track = manager.queue.get_current_track().await;
+                if !manager
+                    .session_matches(expected_generation, expected_user_id)
+                    .await
+                    || !manager.is_current_session(&session)
+                {
+                    session.bridge.mark_resume_failed();
+                    return;
+                }
+                let current_queue_track = manager
+                    .queue
+                    .get_current_track_for(expected_user_id)
+                    .await;
                 let (track, start_at) = match (current_queue_track, session_track) {
                     (Some(queue_track), Some(loaded_track))
                         if same_queue_entry(&queue_track, &loaded_track) =>
@@ -899,16 +1136,25 @@ impl CastManager {
                         return;
                     }
                 };
-                if let Err(error) = manager.load_into(&session, &track, start_at).await {
+                if let Err(error) = manager
+                    .load_into(
+                        &session,
+                        expected_generation,
+                        expected_user_id,
+                        &track,
+                        start_at,
+                        true,
+                    )
+                    .await
+                {
                     warn!("Could not resume the cast stream: {error}");
                     session.bridge.mark_resume_failed();
                     // Only a failure of the session this manager still holds
                     // reaches the user; a lost connection is never announced.
-                    let still_ours = manager
-                        .session
-                        .read()
-                        .as_ref()
-                        .is_some_and(|current| Arc::ptr_eq(current, &session));
+                    let still_ours = manager.is_current_session(&session)
+                        && manager
+                            .session_matches(expected_generation, expected_user_id)
+                            .await;
                     if still_ours {
                         record_playback_error(&manager.playback_error, &track, &error).await;
                     }
@@ -919,10 +1165,26 @@ impl CastManager {
         }
     }
 
-    pub fn pause(self: &Arc<Self>) {
-        let Some(session) = self.session.read().clone() else {
+    pub fn play_for(self: &Arc<Self>, expected_generation: u64, expected_user_id: u64) {
+        let Some(session) = self
+            .session
+            .read()
+            .clone()
+            .filter(|s| Self::session_matches_owner(s, expected_generation, expected_user_id))
+        else {
             return;
         };
+        self.play_session(session);
+    }
+
+    pub fn play(self: &Arc<Self>) {
+        let Some(session) = self.active_session_for_current_auth() else {
+            return;
+        };
+        self.play_session(session);
+    }
+
+    fn pause_session(self: &Arc<Self>, session: Arc<Session>) {
         if !session.bridge.is_alive() {
             self.spawn_recover(Handback::FollowDevice);
             return;
@@ -930,23 +1192,55 @@ impl CastManager {
         session.bridge.pause();
     }
 
+    pub fn pause_for(self: &Arc<Self>, expected_generation: u64, expected_user_id: u64) {
+        let Some(session) = self
+            .session
+            .read()
+            .clone()
+            .filter(|s| Self::session_matches_owner(s, expected_generation, expected_user_id))
+        else {
+            return;
+        };
+        self.pause_session(session);
+    }
+
+    pub fn pause(self: &Arc<Self>) {
+        let Some(session) = self.active_session_for_current_auth() else {
+            return;
+        };
+        self.pause_session(session);
+    }
+
+    pub fn toggle_for(self: &Arc<Self>, expected_generation: u64, expected_user_id: u64) {
+        let Some(session) = self
+            .session
+            .read()
+            .clone()
+            .filter(|s| Self::session_matches_owner(s, expected_generation, expected_user_id))
+        else {
+            return;
+        };
+        if session.bridge.media.read().playback_state() == PlaybackState::Playing {
+            self.pause_session(session);
+        } else {
+            self.play_session(session);
+        }
+    }
+
     pub fn toggle(self: &Arc<Self>) {
-        let Some(session) = self.session.read().clone() else {
+        let Some(session) = self.active_session_for_current_auth() else {
             return;
         };
         // The device's state, not a local mirror: a pause made on the
         // receiver or by another sender has to make the next press a play.
         if session.bridge.media.read().playback_state() == PlaybackState::Playing {
-            self.pause();
+            self.pause_session(session);
         } else {
-            self.play();
+            self.play_session(session);
         }
     }
 
-    pub fn stop(self: &Arc<Self>) {
-        let Some(session) = self.session.read().clone() else {
-            return;
-        };
+    fn stop_session(self: &Arc<Self>, session: Arc<Session>) {
         if !session.bridge.is_alive() {
             self.spawn_recover(Handback::FollowDevice);
             return;
@@ -955,14 +1249,26 @@ impl CastManager {
         session.bridge.stop();
     }
 
-    /// A DASH track is a finite asset, so the receiver seeks its own timeline.
-    pub fn seek(self: &Arc<Self>, seconds: f64) {
-        if !seconds.is_finite() {
-            return;
-        }
-        let Some(session) = self.session.read().clone() else {
+    pub fn stop_for(self: &Arc<Self>, expected_generation: u64, expected_user_id: u64) {
+        let Some(session) = self
+            .session
+            .read()
+            .clone()
+            .filter(|s| Self::session_matches_owner(s, expected_generation, expected_user_id))
+        else {
             return;
         };
+        self.stop_session(session);
+    }
+
+    pub fn stop(self: &Arc<Self>) {
+        let Some(session) = self.active_session_for_current_auth() else {
+            return;
+        };
+        self.stop_session(session);
+    }
+
+    fn seek_session(self: &Arc<Self>, session: Arc<Session>, seconds: f64) {
         if !session.bridge.is_alive() {
             self.spawn_recover(Handback::FollowDevice);
             return;
@@ -976,8 +1282,64 @@ impl CastManager {
         self.position_generation.fetch_add(1, Ordering::SeqCst);
     }
 
+    pub fn seek_for(
+        self: &Arc<Self>,
+        expected_generation: u64,
+        expected_user_id: u64,
+        seconds: f64,
+    ) {
+        if !seconds.is_finite() {
+            return;
+        }
+        let Some(session) = self
+            .session
+            .read()
+            .clone()
+            .filter(|s| Self::session_matches_owner(s, expected_generation, expected_user_id))
+        else {
+            return;
+        };
+        self.seek_session(session, seconds);
+    }
+
+    /// A DASH track is a finite asset, so the receiver seeks its own timeline.
+    pub fn seek(self: &Arc<Self>, seconds: f64) {
+        if !seconds.is_finite() {
+            return;
+        }
+        let Some(session) = self.active_session_for_current_auth() else {
+            return;
+        };
+        self.seek_session(session, seconds);
+    }
+
     pub fn position_generation(&self) -> u64 {
         self.position_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn set_volume_for(
+        self: &Arc<Self>,
+        expected_generation: u64,
+        expected_user_id: u64,
+        volume: f64,
+    ) {
+        if !volume.is_finite() {
+            return;
+        }
+        let level = volume.clamp(0.0, 1.0);
+        if let Some(session) = self
+            .session
+            .read()
+            .clone()
+            .filter(|s| Self::session_matches_owner(s, expected_generation, expected_user_id))
+        {
+            if !session.bridge.is_alive() {
+                self.spawn_recover(Handback::FollowDevice);
+                return;
+            }
+            session.bridge.set_volume(level);
+            *self.volume.write() = level;
+        }
     }
 
     pub fn set_volume(self: &Arc<Self>, volume: f64) {
@@ -985,7 +1347,7 @@ impl CastManager {
             return;
         }
         let level = volume.clamp(0.0, 1.0);
-        if let Some(session) = self.session.read().clone() {
+        if let Some(session) = self.active_session_for_current_auth() {
             if !session.bridge.is_alive() {
                 self.spawn_recover(Handback::FollowDevice);
                 return;
@@ -1006,7 +1368,7 @@ impl CastManager {
     }
 
     pub fn get_volume(&self) -> f64 {
-        if let Some(session) = self.session.read().as_ref() {
+        if let Some(session) = self.active_session_for_current_auth() {
             if let Some(live) = session.bridge.volume() {
                 *self.volume.write() = live;
                 return live;
@@ -1108,8 +1470,14 @@ impl CastAwarePlayback {
         Self { mpv, cast }
     }
 
+    fn current_cast_snapshot(&self) -> Option<CastSnapshot> {
+        let session = self.cast.active_session_for_current_auth()?;
+        self.cast
+            .snapshot_for(session.auth_generation.load(Ordering::SeqCst), session.owner_user_id)
+    }
+
     fn active_state(&self) -> Option<PlaybackState> {
-        self.cast.snapshot().map(|snapshot| snapshot.state)
+        self.current_cast_snapshot().map(|snapshot| snapshot.state)
     }
 }
 
@@ -1134,15 +1502,13 @@ impl MprisPlayback for CastAwarePlayback {
     }
 
     fn get_position(&self) -> f64 {
-        self.cast
-            .snapshot()
+        self.current_cast_snapshot()
             .map(|snapshot| snapshot.position)
             .unwrap_or_else(|| MpvPlayer::get_position(&self.mpv))
     }
 
     fn get_duration(&self) -> f64 {
-        self.cast
-            .snapshot()
+        self.current_cast_snapshot()
             .map(|snapshot| snapshot.duration)
             .unwrap_or_else(|| MpvPlayer::get_duration(&self.mpv))
     }
@@ -1239,6 +1605,7 @@ mod tests {
     use crate::mpv::PlaybackState;
     use crate::queue::TrackItem;
     use std::collections::HashMap;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     fn scratch_dir(name: &str) -> std::path::PathBuf {
@@ -1479,5 +1846,153 @@ mod tests {
         assert!(!is_stream_blocked(false, true, loaded, 0, past_grace));
         assert!(!is_stream_blocked(true, false, loaded, 0, past_grace));
         assert!(!is_stream_blocked(true, true, 0, 0, past_grace));
+    }
+
+    async fn test_cast_manager(user_id: u64, generation: u64) -> (Arc<super::CastManager>, Arc<crate::auth::AuthManager>) {
+        use crate::auth::{AuthManager, SessionTokens};
+        use crate::catalogue::CatalogueManager;
+        use crate::mpv::MpvPlayer;
+        use crate::queue::QueueManager;
+
+        let (eos_tx, _eos_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (refresh_tx, _refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stall_tx, _stall_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (started_tx, _started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (play_tx, _play_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cast_event_tx, _cast_event_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let auth = Arc::new(AuthManager::new_for_test(SessionTokens {
+            access_token: format!("token-{user_id}-{generation}"),
+            refresh_token: format!("refresh-{user_id}"),
+            user_id,
+            client_id: "6BDSRdpK9hqEBTgU".into(),
+            country_code: "US".into(),
+            expires_at: 2_000_000_000,
+            generation,
+        }));
+        let player = Arc::new(MpvPlayer::new(eos_tx, refresh_tx, stall_tx, started_tx).unwrap());
+        let queue = Arc::new(QueueManager::new());
+        let catalogue = Arc::new(CatalogueManager::new(auth.clone()));
+        let playback_error = Arc::new(tokio::sync::RwLock::new(None));
+        let cast = super::CastManager::start(
+            auth.clone(),
+            player,
+            queue,
+            catalogue,
+            play_tx,
+            cast_event_tx,
+            playback_error,
+        )
+        .await;
+        (cast, auth)
+    }
+
+    #[tokio::test]
+    async fn stale_cast_connect_cannot_publish_after_account_switch_or_logout() {
+        let (cast, auth) = test_cast_manager(1001, 1).await;
+        let (bridge, _rx) = super::Bridge::new_for_test();
+        let stale_session = Arc::new(super::Session::new(
+            1001,
+            1,
+            device("living-room", "192.0.2.50"),
+            bridge,
+            0.8,
+        ));
+
+        // Simulate Account B signing in while Account A's connect was in flight.
+        {
+            let mut tokens = auth.tokens.write().await;
+            tokens.generation = 2;
+            tokens.user_id = 2002;
+            tokens.access_token = "token-2002-2".into();
+        }
+
+        assert!(
+            !cast
+                .publish_session_if_current(Arc::clone(&stale_session), 1, 1001)
+                .await,
+            "stale connect from Account A must not publish after Account B signs in"
+        );
+        assert!(!cast.is_active());
+        assert!(cast.snapshot().is_none());
+
+        // Top-level connect() also aborts immediately when the captured generation is stale.
+        let err = cast.connect("living-room", 1, 1001).await.unwrap_err();
+        assert!(err.contains("Session changed"), "unexpected error: {err}");
+        assert!(cast.snapshot().is_none());
+
+        // Same after logout.
+        auth.logout_in_memory().await;
+        assert!(
+            !cast
+                .publish_session_if_current(stale_session, 2, 2002)
+                .await
+        );
+        assert!(cast.snapshot().is_none());
+    }
+
+    #[tokio::test]
+    async fn foreign_or_stale_cast_receiver_never_receives_new_account_tracks_or_commands() {
+        let (cast, auth) = test_cast_manager(1001, 1).await;
+        let (bridge, mut rx) = super::Bridge::new_for_test();
+        let session_a = Arc::new(super::Session::new(
+            1001,
+            1,
+            device("speaker-a", "192.0.2.51"),
+            bridge,
+            0.7,
+        ));
+        assert!(
+            cast.publish_session_if_current(Arc::clone(&session_a), 1, 1001)
+                .await
+        );
+        assert!(cast.is_active_for(1, 1001));
+        assert!(cast.snapshot_for(1, 1001).is_some());
+
+        // Switch active auth session to Account B (gen 2) without clearing the receiver.
+        {
+            let mut tokens = auth.tokens.write().await;
+            tokens.generation = 2;
+            tokens.user_id = 2002;
+            tokens.access_token = "token-2002-2".into();
+        }
+
+        // Account B must not see or use Account A's receiver.
+        assert!(!cast.is_active());
+        assert!(!cast.is_active_for(2, 2002));
+        assert!(cast.snapshot_for(2, 2002).is_none());
+
+        let track_b = TrackItem {
+            id: "track-b-secret".into(),
+            title: "Secret Track B".into(),
+            artist: "Artist B".into(),
+            duration: 180.0,
+            ..Default::default()
+        };
+        assert!(cast.play_track_for(2, 2002, &track_b).await.is_err());
+        assert!(cast.play_track_for(1, 1001, &track_b).await.is_err());
+
+        // Transport commands from Account B or sync MPRIS must not reach receiver A.
+        cast.play_for(2, 2002);
+        cast.pause_for(2, 2002);
+        cast.toggle_for(2, 2002);
+        cast.stop_for(2, 2002);
+        cast.seek_for(2, 2002, 15.0);
+        cast.set_volume_for(2, 2002, 0.5);
+        cast.play();
+        cast.pause();
+        cast.stop();
+        assert!(
+            rx.try_recv().is_err(),
+            "stale/foreign receiver must receive zero Cast commands"
+        );
+
+        // adopt_auth_generation must never adopt a receiver owned by another user.
+        cast.adopt_auth_generation(2002, 2);
+        assert!(!cast.is_active_for(2, 2002));
+
+        // Same-account adoption works only for the true owner.
+        cast.adopt_auth_generation(1001, 3);
+        assert!(cast.is_active_for(3, 1001));
     }
 }

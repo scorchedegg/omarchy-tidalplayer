@@ -263,6 +263,28 @@ pub struct Bridge {
 }
 
 impl Bridge {
+    #[cfg(test)]
+    pub(super) fn new_for_test() -> (Arc<Self>, mpsc::UnboundedReceiver<CastMessage>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let bridge = Arc::new(Self {
+            tx,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            media: Arc::new(parking_lot::RwLock::new(MediaInfo::default())),
+            volume: Arc::new(parking_lot::RwLock::new(1.0)),
+            volume_known: Arc::new(AtomicBool::new(false)),
+            transport_id: Arc::new(parking_lot::RwLock::new(Some("transport-1".to_string()))),
+            session_id: Arc::new(parking_lot::RwLock::new(Some("session-1".to_string()))),
+            launch_request_id: Arc::new(AtomicU32::new(0)),
+            launch_lock: Arc::new(Mutex::new(())),
+            request_counter: Arc::new(AtomicU32::new(1)),
+            alive: Arc::new(AtomicBool::new(true)),
+            shutdown: Arc::new(Notify::new()),
+            eos_signaled: Arc::new(AtomicBool::new(false)),
+            failed: Arc::new(AtomicBool::new(false)),
+        });
+        (bridge, rx)
+    }
+
     pub async fn connect(
         host: &str,
         port: u16,

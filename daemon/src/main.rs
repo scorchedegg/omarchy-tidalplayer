@@ -486,6 +486,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Casting owns a LAN listener and one session at a time. It starts before
     // MPRIS because MPRIS dispatches transport calls through it.
     let cast = cast::CastManager::start(
+        auth.clone(),
         player.clone(),
         queue.clone(),
         catalogue.clone(),
@@ -727,7 +728,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let current_track = q.tracks.get(q.current_index).cloned();
                 let context_ref = q.context_ref;
 
-                let cast_snap = cast.snapshot().filter(|c| c.owner_user_id == auth_uid);
+                let cast_snap = cast.snapshot_for(account.auth_generation, auth_uid);
                 let (state, pos, dur, resolved_quality) = match cast_snap {
                     Some(snap) => {
                         let q_str = current_track
@@ -875,9 +876,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let track = request.track;
                     let pause_generation = request.pause_generation;
                     info!("Received play command for track: {} - {}", track.title, track.artist);
+                    let Some(active_snap) = auth_loop
+                        .session_snapshot()
+                        .await
+                        .filter(|s| s.user_id != 0)
+                    else {
+                        info!("Skipping playback request for {} while logged out", track.title);
+                        continue;
+                    };
                     // Play requests can be superseded while they wait in the
                     // channel. Drop them before spending a TIDAL API call.
-                    if queue_loop.get_current_track().await.as_ref() != Some(&track) {
+                    if queue_loop
+                        .get_current_track_for(active_snap.user_id)
+                        .await
+                        .as_ref()
+                        != Some(&track)
+                    {
                         info!("Skipping stale playback request for {}", track.title);
                         continue;
                     }
@@ -894,16 +908,37 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
 
                     // While casting, the device fetches TIDAL's segments itself
-                    // via CastManager::play_track; avoid fetching the local
-                    // stream URL twice or holding playback_command_lock across
-                    // network I/O.
-                    if cast_loop.is_active() {
+                    // via CastManager::play_track_for; revalidate both the
+                    // active session and receiver owner so a stale cast session
+                    // can never receive another account's tracks.
+                    if cast_loop.is_active_for(active_snap.generation, active_snap.user_id) {
                         let play_track = track.clone();
-                        match cast_loop.play_track(&play_track).await {
+                        match cast_loop
+                            .play_track_for(
+                                active_snap.generation,
+                                active_snap.user_id,
+                                &play_track,
+                            )
+                            .await
+                        {
                             Ok(()) => {
-                                if player_loop.pause_generation() == pause_generation
-                                    && cast_loop.is_active()
-                                    && queue_loop.get_current_track().await.as_ref()
+                                let still_current = auth_loop
+                                    .session_snapshot()
+                                    .await
+                                    .is_some_and(|s| {
+                                        s.generation == active_snap.generation
+                                            && s.user_id == active_snap.user_id
+                                    });
+                                if still_current
+                                    && player_loop.pause_generation() == pause_generation
+                                    && cast_loop.is_active_for(
+                                        active_snap.generation,
+                                        active_snap.user_id,
+                                    )
+                                    && queue_loop
+                                        .get_current_track_for(active_snap.user_id)
+                                        .await
+                                        .as_ref()
                                         == Some(&play_track)
                                 {
                                     if !request.handoff {
@@ -914,9 +949,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Err(e) => {
                                 error!("Could not cast {}: {e}", track.title);
-                                if player_loop.pause_generation() == pause_generation
-                                    && cast_loop.is_active()
-                                    && queue_loop.get_current_track().await.as_ref() == Some(&track)
+                                let still_current = auth_loop
+                                    .session_snapshot()
+                                    .await
+                                    .is_some_and(|s| {
+                                        s.generation == active_snap.generation
+                                            && s.user_id == active_snap.user_id
+                                    });
+                                if still_current
+                                    && player_loop.pause_generation() == pause_generation
+                                    && cast_loop.is_active_for(
+                                        active_snap.generation,
+                                        active_snap.user_id,
+                                    )
+                                    && queue_loop
+                                        .get_current_track_for(active_snap.user_id)
+                                        .await
+                                        .as_ref()
+                                        == Some(&track)
                                 {
                                     record_playback_error(&playback_error_loop, &track, &e)
                                         .await;
@@ -930,13 +980,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     // switch to it without a TIDAL or CDN round trip.
                     if player_loop.preloaded_matches(&track) {
                         let _guard = playback_command_lock_loop.lock().await;
-                        let active_uid = auth_loop
-                            .session_snapshot()
-                            .await
-                            .map(|s| s.user_id)
-                            .unwrap_or(0);
-                        if active_uid == 0
-                            || queue_loop.get_current_track_for(active_uid).await.as_ref()
+                        let still_current = auth_loop.session_snapshot().await.is_some_and(|s| {
+                            s.generation == active_snap.generation
+                                && s.user_id == active_snap.user_id
+                        });
+                        if !still_current
+                            || queue_loop
+                                .get_current_track_for(active_snap.user_id)
+                                .await
+                                .as_ref()
                                 != Some(&track)
                         {
                             continue;
@@ -945,7 +997,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             player_loop.mark_stream_stale();
                             continue;
                         }
-                        player_loop.set_owner_user_id(active_uid);
+                        player_loop.set_owner_user_id(active_snap.user_id);
                         match run_pipeline_op(&player_loop, TRANSPORT_OP_TIMEOUT, |p| {
                             p.play_preloaded()
                         })
@@ -976,7 +1028,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     // play request continues.
                     {
                         let _guard = playback_command_lock_loop.lock().await;
-                        if queue_loop.get_current_track().await.as_ref() != Some(&track) {
+                        let still_current = auth_loop.session_snapshot().await.is_some_and(|s| {
+                            s.generation == active_snap.generation
+                                && s.user_id == active_snap.user_id
+                        });
+                        if !still_current
+                            || queue_loop
+                                .get_current_track_for(active_snap.user_id)
+                                .await
+                                .as_ref()
+                                != Some(&track)
+                        {
                             continue;
                         }
                         if player_loop.pause_generation() != pause_generation {
@@ -1074,10 +1136,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         )
                         .await;
                         if handled {
-                            if cast_loop.is_active() {
-                                cast_loop.stop();
+                            let still_current =
+                                auth_loop.session_snapshot().await.is_some_and(|s| {
+                                    s.generation == active_snap.generation
+                                        && s.user_id == active_snap.user_id
+                                });
+                            if still_current {
+                                if cast_loop
+                                    .is_active_for(active_snap.generation, active_snap.user_id)
+                                {
+                                    cast_loop
+                                        .stop_for(active_snap.generation, active_snap.user_id);
+                                }
+                                record_playback_error(&playback_error_loop, &track, &last_error)
+                                    .await;
                             }
-                            record_playback_error(&playback_error_loop, &track, &last_error).await;
                         } else if player_loop.pause_generation() != pause_generation {
                             player_loop.mark_stream_stale();
                         }
@@ -1085,18 +1158,47 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     };
 
                     // Casting may have started while the local fetch was in flight.
-                    if cast_loop.is_active() {
-                        if queue_loop.get_current_track().await.as_ref() != Some(&track)
+                    // Only route to a receiver owned by the same active session.
+                    if cast_loop.is_active_for(active_snap.generation, active_snap.user_id) {
+                        let still_current = auth_loop.session_snapshot().await.is_some_and(|s| {
+                            s.generation == active_snap.generation
+                                && s.user_id == active_snap.user_id
+                        });
+                        if !still_current
+                            || queue_loop
+                                .get_current_track_for(active_snap.user_id)
+                                .await
+                                .as_ref()
+                                != Some(&track)
                             || player_loop.pause_generation() != pause_generation
                         {
                             continue;
                         }
                         let play_track = track.clone();
-                        match cast_loop.play_track(&play_track).await {
+                        match cast_loop
+                            .play_track_for(
+                                active_snap.generation,
+                                active_snap.user_id,
+                                &play_track,
+                            )
+                            .await
+                        {
                             Ok(()) => {
-                                if player_loop.pause_generation() == pause_generation
-                                    && cast_loop.is_active()
-                                    && queue_loop.get_current_track().await.as_ref()
+                                let still_current =
+                                    auth_loop.session_snapshot().await.is_some_and(|s| {
+                                        s.generation == active_snap.generation
+                                            && s.user_id == active_snap.user_id
+                                    });
+                                if still_current
+                                    && player_loop.pause_generation() == pause_generation
+                                    && cast_loop.is_active_for(
+                                        active_snap.generation,
+                                        active_snap.user_id,
+                                    )
+                                    && queue_loop
+                                        .get_current_track_for(active_snap.user_id)
+                                        .await
+                                        .as_ref()
                                         == Some(&play_track)
                                 {
                                     if !request.handoff {
@@ -1107,8 +1209,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Err(e) => {
                                 error!("Could not cast {}: {e}", track.title);
-                                if player_loop.pause_generation() == pause_generation
-                                    && cast_loop.is_active()
+                                let still_current =
+                                    auth_loop.session_snapshot().await.is_some_and(|s| {
+                                        s.generation == active_snap.generation
+                                            && s.user_id == active_snap.user_id
+                                    });
+                                if still_current
+                                    && player_loop.pause_generation() == pause_generation
+                                    && cast_loop.is_active_for(
+                                        active_snap.generation,
+                                        active_snap.user_id,
+                                    )
+                                    && queue_loop
+                                        .get_current_track_for(active_snap.user_id)
+                                        .await
+                                        .as_ref()
+                                        == Some(&track)
                                 {
                                     record_playback_error(&playback_error_loop, &track, &e)
                                         .await;
@@ -1119,13 +1235,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
 
                     let _guard = playback_command_lock_loop.lock().await;
-                    let active_uid = auth_loop
-                        .session_snapshot()
-                        .await
-                        .map(|s| s.user_id)
-                        .unwrap_or(0);
-                    if active_uid == 0
-                        || queue_loop.get_current_track_for(active_uid).await.as_ref()
+                    let still_current = auth_loop.session_snapshot().await.is_some_and(|s| {
+                        s.generation == active_snap.generation && s.user_id == active_snap.user_id
+                    });
+                    if !still_current
+                        || queue_loop
+                            .get_current_track_for(active_snap.user_id)
+                            .await
+                            .as_ref()
                             != Some(&track)
                     {
                         info!("Skipping stale playback request for {}", track.title);
@@ -1139,7 +1256,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         );
                         continue;
                     }
-                    player_loop.set_owner_user_id(active_uid);
+                    player_loop.set_owner_user_id(active_snap.user_id);
                     let play_track = track.clone();
                     if let Err(e) = run_stream_op(&player_loop, STREAM_LOAD_TIMEOUT, move |p| {
                         // Re-check the pause intent for each attempt: a pause
@@ -1181,17 +1298,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     // track: arm the preload for its successor. Every play path
                     // lands here, so no caller can forget to re-arm it. While
                     // casting, mpv holds nothing to preload into.
-                    if !cast_loop.is_active() {
-                        spawn_preload(
-                            player_loop.clone(),
-                            queue_loop.clone(),
-                            catalogue_loop.clone(),
-                            loaded,
-                        );
+                    if let Some(snap) = auth_loop.session_snapshot().await.filter(|s| s.user_id != 0)
+                    {
+                        if !cast_loop.is_active_for(snap.generation, snap.user_id)
+                            && queue_loop.owner_user_id().await == snap.user_id
+                        {
+                            spawn_preload(
+                                player_loop.clone(),
+                                queue_loop.clone(),
+                                catalogue_loop.clone(),
+                                loaded,
+                            );
+                        }
                     }
                 }
                 Some(_) = eos_rx.recv() => {
                     let _guard = playback_command_lock_loop.lock().await;
+                    let Some(active_snap) = auth_loop
+                        .session_snapshot()
+                        .await
+                        .filter(|s| s.user_id != 0)
+                    else {
+                        continue;
+                    };
+                    if queue_loop.owner_user_id().await != active_snap.user_id {
+                        continue;
+                    }
                     if let Some(mut finished) = active_play_loop
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1215,10 +1347,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let _guard = playback_command_lock_loop.lock().await;
                     match event {
                         cast::CastEvent::Finished => {
+                            let Some(active_snap) = auth_loop
+                                .session_snapshot()
+                                .await
+                                .filter(|s| s.user_id != 0)
+                            else {
+                                continue;
+                            };
                             // A device that finished before the user stopped
-                            // casting must not move the queue after the
-                            // session ended.
-                            if !cast_loop.is_active() {
+                            // casting or switched accounts must not move the
+                            // queue after the session ended.
+                            if !cast_loop.is_active_for(active_snap.generation, active_snap.user_id)
+                                || queue_loop.owner_user_id().await != active_snap.user_id
+                            {
                                 continue;
                             }
                             if let Some(mut finished) = active_play_loop
@@ -1278,8 +1419,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     // playback: the stream has no consumer. The player has
                     // already paused mpv and marked the stream stale, so the
                     // next Play reloads; here the user gets to see why.
-                    if let Some(track) = queue_loop.get_current_track().await {
-                        record_playback_error(&playback_error_loop, &track, AUDIO_STALLED).await;
+                    if let Some(snap) = auth_loop.session_snapshot().await.filter(|s| s.user_id != 0)
+                    {
+                        if let Some(track) = queue_loop.get_current_track_for(snap.user_id).await {
+                            record_playback_error(&playback_error_loop, &track, AUDIO_STALLED).await;
+                        }
                     }
                 }
             }
@@ -1332,7 +1476,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     rpc::remove_socket();
 
     // Stop the background persistence and sync tasks before the final flush so
-    // they cannot race on the shared `.json.tmp` paths.
+    // they cannot race with shutdown state writes.
     play_tracker_task.abort();
     recent_sync_task.abort();
     queue_persist_task.abort();

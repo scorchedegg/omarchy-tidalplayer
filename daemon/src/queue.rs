@@ -1,3 +1,4 @@
+use crate::auth::AuthManager;
 use serde::{Deserialize, Serialize};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -456,6 +457,54 @@ impl QueueManager {
         state.owner_user_id = owner_user_id;
     }
 
+    /// Verifies that the queue is either unowned (`owner_user_id == 0`) or
+    /// already owned by `owner_user_id`, claiming ownership when unowned.
+    /// Returns `false` without mutating when the queue belongs to another
+    /// account or `owner_user_id == 0`.
+    fn claim_or_verify_owner_locked(state: &mut QueueState, owner_user_id: u64) -> bool {
+        if owner_user_id == 0 {
+            return false;
+        }
+        if state.owner_user_id != 0 && state.owner_user_id != owner_user_id {
+            return false;
+        }
+        state.owner_user_id = owner_user_id;
+        true
+    }
+
+    async fn session_matches(
+        auth: &AuthManager,
+        expected_generation: u64,
+        expected_user_id: u64,
+    ) -> bool {
+        expected_user_id != 0
+            && auth.session_snapshot().await.is_some_and(|snap| {
+                snap.generation == expected_generation && snap.user_id == expected_user_id
+            })
+    }
+
+    pub async fn set_queue_for_session(
+        &self,
+        auth: &AuthManager,
+        expected_generation: u64,
+        owner_user_id: u64,
+        tracks: Vec<TrackItem>,
+        start_index: usize,
+        context: Option<String>,
+    ) -> Option<TrackItem> {
+        if owner_user_id == 0 {
+            return None;
+        }
+        self.set_queue_inner(
+            Some((Some((auth, expected_generation)), owner_user_id)),
+            tracks,
+            start_index,
+            context,
+        )
+        .await
+    }
+
+    #[cfg(test)]
     pub async fn set_queue_for_account(
         &self,
         owner_user_id: u64,
@@ -466,7 +515,7 @@ impl QueueManager {
         if owner_user_id == 0 {
             return None;
         }
-        self.set_queue_inner(Some(owner_user_id), tracks, start_index, context)
+        self.set_queue_inner(Some((None, owner_user_id)), tracks, start_index, context)
             .await
     }
 
@@ -483,7 +532,7 @@ impl QueueManager {
 
     async fn set_queue_inner(
         &self,
-        owner_user_id: Option<u64>,
+        owner: Option<(Option<(&AuthManager, u64)>, u64)>,
         tracks: Vec<TrackItem>,
         start_index: usize,
         context: Option<String>,
@@ -510,7 +559,12 @@ impl QueueManager {
         let mut tracks = playable;
 
         let mut state = self.state.write().await;
-        if let Some(uid) = owner_user_id {
+        if let Some((auth_check, uid)) = owner {
+            if let Some((auth, expected_generation)) = auth_check {
+                if !Self::session_matches(auth, expected_generation, uid).await {
+                    return None;
+                }
+            }
             Self::reset_if_foreign_locked(&mut state, uid);
         }
         self.mark_dirty();
@@ -548,8 +602,19 @@ impl QueueManager {
         state.tracks.get(state.current_index).cloned()
     }
 
-    pub async fn set_context_ref(&self, context_ref: Option<serde_json::Value>) {
-        self.state.write().await.context_ref = context_ref;
+    pub async fn set_context_ref_for(
+        &self,
+        owner_user_id: u64,
+        context_ref: Option<serde_json::Value>,
+    ) {
+        if owner_user_id == 0 {
+            return;
+        }
+        let mut state = self.state.write().await;
+        if state.owner_user_id != owner_user_id {
+            return;
+        }
+        state.context_ref = context_ref;
         self.mark_dirty();
     }
 
@@ -674,16 +739,27 @@ impl QueueManager {
         }
     }
 
-    pub async fn append_for_account(&self, owner_user_id: u64, mut new_tracks: Vec<TrackItem>) {
+    pub async fn append_for_session(
+        &self,
+        auth: &AuthManager,
+        expected_generation: u64,
+        owner_user_id: u64,
+        mut new_tracks: Vec<TrackItem>,
+    ) -> bool {
         if owner_user_id == 0 {
-            return;
+            return false;
         }
         new_tracks.retain(|t| t.available);
-        if new_tracks.is_empty() {
-            return;
-        }
         let mut state = self.state.write().await;
-        Self::reset_if_foreign_locked(&mut state, owner_user_id);
+        if !Self::session_matches(auth, expected_generation, owner_user_id).await {
+            return false;
+        }
+        if !Self::claim_or_verify_owner_locked(&mut state, owner_user_id) {
+            return false;
+        }
+        if new_tracks.is_empty() {
+            return true;
+        }
         let start_tlid = next_tlid(&state);
         for (i, t) in new_tracks.iter_mut().enumerate() {
             t.tlid = Some(start_tlid + i as u64);
@@ -691,14 +767,53 @@ impl QueueManager {
         state.default_tracks.extend(new_tracks.clone());
         state.tracks.extend(new_tracks);
         self.mark_dirty();
+        true
     }
 
-    pub async fn play_next_for_account(&self, owner_user_id: u64, mut track: TrackItem) {
+    #[cfg(test)]
+    pub async fn append_for_account(
+        &self,
+        owner_user_id: u64,
+        mut new_tracks: Vec<TrackItem>,
+    ) -> bool {
+        if owner_user_id == 0 {
+            return false;
+        }
+        new_tracks.retain(|t| t.available);
+        let mut state = self.state.write().await;
+        if !Self::claim_or_verify_owner_locked(&mut state, owner_user_id) {
+            return false;
+        }
+        if new_tracks.is_empty() {
+            return true;
+        }
+        let start_tlid = next_tlid(&state);
+        for (i, t) in new_tracks.iter_mut().enumerate() {
+            t.tlid = Some(start_tlid + i as u64);
+        }
+        state.default_tracks.extend(new_tracks.clone());
+        state.tracks.extend(new_tracks);
+        self.mark_dirty();
+        true
+    }
+
+    pub async fn play_next_for_session(
+        &self,
+        auth: &AuthManager,
+        expected_generation: u64,
+        owner_user_id: u64,
+        mut track: TrackItem,
+    ) -> bool {
         if owner_user_id == 0 || !track.available {
-            return;
+            return false;
         }
         let mut state = self.state.write().await;
-        Self::reset_if_foreign_locked(&mut state, owner_user_id);
+        if !Self::session_matches(auth, expected_generation, owner_user_id).await {
+            return false;
+        }
+        if !Self::claim_or_verify_owner_locked(&mut state, owner_user_id) {
+            return false;
+        }
         let insert_idx = if state.tracks.is_empty() {
             0
         } else {
@@ -725,16 +840,43 @@ impl QueueManager {
         };
         state.default_tracks.insert(default_idx, track);
         self.mark_dirty();
+        true
     }
 
-    pub async fn set_repeat_for_account(&self, owner_user_id: u64, mode: &str) {
+    pub async fn set_repeat_for_session(
+        &self,
+        auth: &AuthManager,
+        expected_generation: u64,
+        owner_user_id: u64,
+        mode: &str,
+    ) -> bool {
         if owner_user_id == 0 {
-            return;
+            return false;
         }
         let mut state = self.state.write().await;
-        Self::reset_if_foreign_locked(&mut state, owner_user_id);
+        if !Self::session_matches(auth, expected_generation, owner_user_id).await {
+            return false;
+        }
+        if !Self::claim_or_verify_owner_locked(&mut state, owner_user_id) {
+            return false;
+        }
         state.repeat_mode = normalize_repeat_mode(mode);
         self.mark_settings_dirty();
+        true
+    }
+
+    #[cfg(test)]
+    pub async fn set_repeat_for_account(&self, owner_user_id: u64, mode: &str) -> bool {
+        if owner_user_id == 0 {
+            return false;
+        }
+        let mut state = self.state.write().await;
+        if !Self::claim_or_verify_owner_locked(&mut state, owner_user_id) {
+            return false;
+        }
+        state.repeat_mode = normalize_repeat_mode(mode);
+        self.mark_settings_dirty();
+        true
     }
 
     pub async fn set_repeat(&self, mode: &str) {
@@ -743,13 +885,38 @@ impl QueueManager {
         self.mark_settings_dirty();
     }
 
-    pub async fn set_shuffle_for_account(&self, owner_user_id: u64, enabled: bool) {
+    pub async fn set_shuffle_for_session(
+        &self,
+        auth: &AuthManager,
+        expected_generation: u64,
+        owner_user_id: u64,
+        enabled: bool,
+    ) -> bool {
         if owner_user_id == 0 {
-            return;
+            return false;
         }
         let mut state = self.state.write().await;
-        Self::reset_if_foreign_locked(&mut state, owner_user_id);
+        if !Self::session_matches(auth, expected_generation, owner_user_id).await {
+            return false;
+        }
+        if !Self::claim_or_verify_owner_locked(&mut state, owner_user_id) {
+            return false;
+        }
         self.apply_shuffle_locked(&mut state, enabled);
+        true
+    }
+
+    #[cfg(test)]
+    pub async fn set_shuffle_for_account(&self, owner_user_id: u64, enabled: bool) -> bool {
+        if owner_user_id == 0 {
+            return false;
+        }
+        let mut state = self.state.write().await;
+        if !Self::claim_or_verify_owner_locked(&mut state, owner_user_id) {
+            return false;
+        }
+        self.apply_shuffle_locked(&mut state, enabled);
+        true
     }
 
     pub async fn set_shuffle(&self, enabled: bool) {
@@ -1294,5 +1461,70 @@ mod tests {
         .unwrap();
         assert!(legacy.available);
         assert!(TrackItem::default().available);
+    }
+
+    #[tokio::test]
+    async fn late_append_and_mutations_from_outgoing_account_never_replace_incoming_queue() {
+        use crate::auth::SessionTokens;
+
+        let auth = AuthManager::new_for_test(SessionTokens {
+            access_token: "token-a".into(),
+            refresh_token: "refresh-a".into(),
+            user_id: 1001,
+            client_id: "6BDSRdpK9hqEBTgU".into(),
+            country_code: "US".into(),
+            expires_at: 2_000_000_000,
+            generation: 1,
+        });
+        let q = QueueManager::new();
+        let track_a = TrackItem {
+            id: "track-a".into(),
+            title: "Account A Song".into(),
+            ..Default::default()
+        };
+        let track_b = TrackItem {
+            id: "track-b".into(),
+            title: "Account B Song".into(),
+            ..Default::default()
+        };
+
+        // Switch active session to Account B (generation 2) and establish B's queue.
+        {
+            let mut tokens = auth.tokens.write().await;
+            tokens.generation = 2;
+            tokens.user_id = 2002;
+            tokens.access_token = "token-b".into();
+        }
+        let started = q
+            .set_queue_for_session(&auth, 2, 2002, vec![track_b.clone()], 0, Some("B Mix".into()))
+            .await;
+        assert_eq!(started.as_ref().map(|t| t.id.as_str()), Some("track-b"));
+        assert!(q.set_repeat_for_session(&auth, 2, 2002, "all").await);
+
+        // Late append/play_next/repeat/shuffle/set_queue from outgoing Account A (gen 1)
+        // must all be rejected and leave Account B's queue completely untouched.
+        assert!(!q.append_for_session(&auth, 1, 1001, vec![track_a.clone()]).await);
+        assert!(!q.append_for_account(1001, vec![track_a.clone()]).await);
+        assert!(!q.play_next_for_session(&auth, 1, 1001, track_a.clone()).await);
+        assert!(!q.set_repeat_for_session(&auth, 1, 1001, "off").await);
+        assert!(!q.set_shuffle_for_session(&auth, 1, 1001, true).await);
+        assert!(q
+            .set_queue_for_session(&auth, 1, 1001, vec![track_a.clone()], 0, Some("A Mix".into()))
+            .await
+            .is_none());
+
+        let state = q.get_state_for(2002).await;
+        assert_eq!(q.owner_user_id().await, 2002);
+        assert_eq!(state.tracks.len(), 1);
+        assert_eq!(state.tracks[0].id, "track-b");
+        assert_eq!(state.playing_context, "B Mix");
+        assert_eq!(q.playback_settings_for(2002).await, (false, "all".into()));
+
+        // Even when Account B has an empty queue after sign-in, a late append
+        // from Account A (gen 1) must still be rejected by session revalidation.
+        q.clear().await;
+        assert!(!q.append_for_session(&auth, 1, 1001, vec![track_a]).await);
+        assert_eq!(q.owner_user_id().await, 0);
+        assert!(q.get_state_for(2002).await.tracks.is_empty());
     }
 }
