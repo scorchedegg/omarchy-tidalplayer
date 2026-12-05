@@ -37,8 +37,15 @@ make_sandbox() {
   cat <<'STUB' > "$box/bin/systemctl"
 #!/usr/bin/env bash
 echo "systemctl $*" >> "$STUB_LOG"
-if [[ "${1:-}" == "--user" && "${2:-}" == "show" ]]; then
-  echo "${FAKE_LOAD_STATE:-not-found}"
+if [[ "${1:-}" == "--user" && "${2:-}" == "show" && "${3:-}" == "-p" ]]; then
+  prop="${4:-}"
+  case "$prop" in
+    LoadState) echo "${FAKE_LOAD_STATE:-not-found}" ;;
+    FragmentPath) echo "${FAKE_FRAGMENT_PATH:-}" ;;
+    DropInPaths) echo "${FAKE_DROPIN_PATHS:-}" ;;
+    ExecStart) printf '%s\n' "${FAKE_EXEC_START:-}" ;;
+    MainPID) echo "${FAKE_MAIN_PID:-0}" ;;
+  esac
 fi
 exit 0
 STUB
@@ -59,17 +66,15 @@ STUB
 run_uninstall() {
   local box="$1"
   local subdir="${2:-scorchedegg.tidalplayer}"
-  local fake_load_state="${3:-not-found}"
   PATH="$box/bin:$PATH" \
     XDG_CONFIG_HOME="$box/config" \
     XDG_STATE_HOME="$box/state" \
     XDG_RUNTIME_DIR="$box/runtime" \
     STUB_LOG="$box/calls.log" \
-    FAKE_LOAD_STATE="$fake_load_state" \
     bash "$box/plugins/$subdir/scripts/uninstall.sh" --yes >/dev/null
 }
 
-# 1. Owned units removed, user drop-ins preserved, prefix-colliding runtime & legacy state untouched.
+# 1. Owned units with harmless Environment= drop-in are removed; drop-in, prefix-colliding runtime & legacy state preserved.
 box="$(make_sandbox owned)"
 pdir="$box/plugins/scorchedegg.tidalplayer"
 cat <<UNIT > "$box/config/systemd/user/omarchy-tidalplayer.service"
@@ -79,7 +84,10 @@ UNIT
 ln -s "$box/config/systemd/user/omarchy-tidalplayer.service" \
   "$box/config/systemd/user/default.target.wants/omarchy-tidalplayer.service"
 mkdir -p "$box/config/systemd/user/omarchy-tidalplayer.service.d"
-echo "[Service]" > "$box/config/systemd/user/omarchy-tidalplayer.service.d/override.conf"
+cat <<'DROPIN' > "$box/config/systemd/user/omarchy-tidalplayer.service.d/override.conf"
+[Service]
+Environment=RUST_LOG=debug
+DROPIN
 
 cat <<UNIT > "$box/config/systemd/user/omarchy-tidalplayerd.service"
 [Service]
@@ -152,7 +160,7 @@ mkdir -p "$box/state/scorchedegg.tidalplayer" "$box/runtime/scorchedegg.tidalpla
 touch "$box/state/scorchedegg.tidalplayer/session.json"
 touch "$box/runtime/scorchedegg.tidalplayer/daemon.sock"
 
-run_uninstall "$box" "scorchedegg.tidalplayer" "loaded"
+FAKE_LOAD_STATE="loaded" run_uninstall "$box"
 
 assert_exists "$box/state/scorchedegg.tidalplayer/session.json"
 assert_exists "$box/runtime/scorchedegg.tidalplayer/daemon.sock"
@@ -194,4 +202,77 @@ run_uninstall "$box" "my %dir/scorchedegg.tidalplayer"
 assert_missing "$box/config/systemd/user/omarchy-tidalplayer.service"
 assert_missing "$pdir"
 
-echo "ok: scripts/uninstall.sh ownership and safety tests passed (5 cases)"
+# 6. Drop-in overriding ExecStart on disk protects the replacement daemon and its state/runtime.
+box="$(make_sandbox dropin_override)"
+pdir="$box/plugins/scorchedegg.tidalplayer"
+cat <<UNIT > "$box/config/systemd/user/omarchy-tidalplayer.service"
+[Service]
+ExecStart="$pdir/bin/omarchy-tidalplayer" daemon
+UNIT
+mkdir -p "$box/config/systemd/user/omarchy-tidalplayer.service.d"
+cat <<'DROPIN' > "$box/config/systemd/user/omarchy-tidalplayer.service.d/override.conf"
+[Service]
+ExecStart=
+ExecStart=/opt/replacement/bin/omarchy-tidalplayer daemon
+DROPIN
+mkdir -p "$box/state/scorchedegg.tidalplayer" "$box/runtime/scorchedegg.tidalplayer"
+touch "$box/state/scorchedegg.tidalplayer/session.json"
+touch "$box/runtime/scorchedegg.tidalplayer/daemon.sock"
+
+run_uninstall "$box"
+
+assert_exists "$box/config/systemd/user/omarchy-tidalplayer.service"
+assert_exists "$box/config/systemd/user/omarchy-tidalplayer.service.d/override.conf"
+assert_exists "$box/state/scorchedegg.tidalplayer/session.json"
+assert_exists "$box/runtime/scorchedegg.tidalplayer/daemon.sock"
+if grep -q "systemctl --user stop" "$box/calls.log"; then
+  fail "stopped service whose drop-in overrides ExecStart"
+fi
+
+# 7. Effective systemd ExecStart from an external drop-in protects the replacement daemon and its state/runtime.
+box="$(make_sandbox effective_override)"
+pdir="$box/plugins/scorchedegg.tidalplayer"
+cat <<UNIT > "$box/config/systemd/user/omarchy-tidalplayer.service"
+[Service]
+ExecStart="$pdir/bin/omarchy-tidalplayer" daemon
+UNIT
+mkdir -p "$box/state/scorchedegg.tidalplayer" "$box/runtime/scorchedegg.tidalplayer"
+touch "$box/state/scorchedegg.tidalplayer/session.json"
+touch "$box/runtime/scorchedegg.tidalplayer/daemon.sock"
+
+FAKE_LOAD_STATE="loaded" \
+  FAKE_FRAGMENT_PATH="$box/config/systemd/user/omarchy-tidalplayer.service" \
+  FAKE_EXEC_START="{ path=/opt/replacement/bin/omarchy-tidalplayer ; argv[]=/opt/replacement/bin/omarchy-tidalplayer daemon ; ignore_errors=no }" \
+  run_uninstall "$box"
+
+assert_exists "$box/config/systemd/user/omarchy-tidalplayer.service"
+assert_exists "$box/state/scorchedegg.tidalplayer/session.json"
+assert_exists "$box/runtime/scorchedegg.tidalplayer/daemon.sock"
+if grep -q "systemctl --user stop" "$box/calls.log"; then
+  fail "stopped service whose effective systemd ExecStart points elsewhere"
+fi
+
+# 8. Effective FragmentPath shadowed outside UNIT_DIR protects the replacement service and its state/runtime.
+box="$(make_sandbox shadowed_fragment)"
+pdir="$box/plugins/scorchedegg.tidalplayer"
+cat <<UNIT > "$box/config/systemd/user/omarchy-tidalplayer.service"
+[Service]
+ExecStart="$pdir/bin/omarchy-tidalplayer" daemon
+UNIT
+mkdir -p "$box/state/scorchedegg.tidalplayer" "$box/runtime/scorchedegg.tidalplayer"
+touch "$box/state/scorchedegg.tidalplayer/session.json"
+touch "$box/runtime/scorchedegg.tidalplayer/daemon.sock"
+
+FAKE_LOAD_STATE="loaded" \
+  FAKE_FRAGMENT_PATH="/run/user/1000/systemd/user/omarchy-tidalplayer.service" \
+  FAKE_EXEC_START="{ path=$pdir/bin/omarchy-tidalplayer ; argv[]=$pdir/bin/omarchy-tidalplayer daemon ; ignore_errors=no }" \
+  run_uninstall "$box"
+
+assert_exists "$box/config/systemd/user/omarchy-tidalplayer.service"
+assert_exists "$box/state/scorchedegg.tidalplayer/session.json"
+assert_exists "$box/runtime/scorchedegg.tidalplayer/daemon.sock"
+if grep -q "systemctl --user stop" "$box/calls.log"; then
+  fail "stopped service shadowed by external FragmentPath"
+fi
+
+echo "ok: scripts/uninstall.sh ownership and safety tests passed (8 cases)"

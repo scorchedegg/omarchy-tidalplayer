@@ -34,6 +34,55 @@ unit_expected_bin() {
   esac
 }
 
+execstart_rhs_matches() {
+  local rhs="$1"
+  shift
+  local raw
+  for raw in "$@"; do
+    if [[ "$rhs" == "$raw" || "$rhs" == "$raw "* ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+unit_path_matches_bin() {
+  local candidate="$1"
+  local rel_bin="$2"
+  [[ -n "$candidate" ]] || return 1
+  if [[ "$candidate" == "$PLUGIN_DIR/$rel_bin" || "$candidate" == "$PLUGIN_DIR_REAL/$rel_bin" ]]; then
+    return 0
+  fi
+  local cand_real bin_real
+  cand_real="$(readlink -f "$candidate" 2>/dev/null || true)"
+  bin_real="$(readlink -f "$PLUGIN_DIR_REAL/$rel_bin" 2>/dev/null || true)"
+  [[ -n "$cand_real" && -n "$bin_real" && "$cand_real" == "$bin_real" ]]
+}
+
+dropin_file_allows_ownership() {
+  local conf="$1"
+  shift
+  # Fail closed if a drop-in cannot be read.
+  [[ -r "$conf" && -f "$conf" ]] || return 1
+
+  local line rhs saw_reset=0 reset_matched=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ "$line" == ExecStart=* ]] || continue
+    rhs="${line#ExecStart=}"
+    if [[ -z "$rhs" ]]; then
+      saw_reset=1
+      reset_matched=0
+    elif execstart_rhs_matches "$rhs" "$@"; then
+      reset_matched=1
+    else
+      return 1
+    fi
+  done <"$conf"
+
+  [[ "$saw_reset" -eq 0 || "$reset_matched" -eq 1 ]]
+}
+
 unit_owned_by_install() {
   local unit="$1"
   local unit_path="$UNIT_DIR/$unit"
@@ -42,31 +91,73 @@ unit_owned_by_install() {
   local rel_bin
   rel_bin="$(unit_expected_bin "$unit")" || return 1
 
-  local cand quoted raw line matched=0
+  local cand quoted line matched=0
   local -a expected=()
   for cand in "$PLUGIN_DIR/$rel_bin" "$PLUGIN_DIR_REAL/$rel_bin"; do
     quoted="$(escape_systemd_arg "$cand")"
     expected+=("$quoted" "$cand")
   done
 
+  # 1. Verify the base unit file points exclusively to this installation.
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     [[ "$line" == ExecStart=* ]] || continue
-    local rhs="${line#ExecStart=}"
-    local line_ok=0
-    for raw in "${expected[@]}"; do
-      if [[ "$rhs" == "$raw" || "$rhs" == "$raw "* ]]; then
-        line_ok=1
-        break
-      fi
-    done
-    if [[ "$line_ok" -eq 0 ]]; then
+    if ! execstart_rhs_matches "${line#ExecStart=}" "${expected[@]}"; then
       return 1
     fi
     matched=1
   done <"$unit_path"
+  [[ "$matched" -eq 1 ]] || return 1
 
-  [[ "$matched" -eq 1 ]]
+  # 2. Verify on-disk drop-ins under $UNIT_DIR/$unit.d do not override ExecStart.
+  local dropin_dir="$UNIT_DIR/$unit.d"
+  if [[ -d "$dropin_dir" ]]; then
+    local conf
+    for conf in "$dropin_dir"/*.conf; do
+      [[ -e "$conf" || -L "$conf" ]] || continue
+      dropin_file_allows_ownership "$conf" "${expected[@]}" || return 1
+    done
+  fi
+
+  # 3. Verify systemd's effective unit state (fragment, drop-ins, ExecStart, MainPID).
+  local load_state
+  load_state="$(systemctl --user show -p LoadState --value "$unit" 2>/dev/null || true)"
+  if [[ "$load_state" == "loaded" ]]; then
+    local fragment unit_real frag_real
+    fragment="$(systemctl --user show -p FragmentPath --value "$unit" 2>/dev/null || true)"
+    unit_real="$(readlink -f "$unit_path" 2>/dev/null || true)"
+    frag_real="$(readlink -f "$fragment" 2>/dev/null || true)"
+    [[ -n "$frag_real" && "$frag_real" == "$unit_real" ]] || return 1
+
+    local dropin_paths extra_conf
+    dropin_paths="$(systemctl --user show -p DropInPaths --value "$unit" 2>/dev/null || true)"
+    if [[ -n "$dropin_paths" ]]; then
+      for extra_conf in $dropin_paths; do
+        dropin_file_allows_ownership "$extra_conf" "${expected[@]}" || return 1
+      done
+    fi
+
+    local exec_lines eff_count=0 eff_line rest eff_path
+    exec_lines="$(systemctl --user show -p ExecStart --value "$unit" 2>/dev/null || true)"
+    while IFS= read -r eff_line; do
+      [[ -n "$eff_line" ]] || continue
+      rest="${eff_line#\{ path=}"
+      [[ "$rest" != "$eff_line" ]] || return 1
+      eff_path="${rest%% ; *}"
+      unit_path_matches_bin "$eff_path" "$rel_bin" || return 1
+      eff_count=$((eff_count + 1))
+    done <<<"$exec_lines"
+    [[ "$eff_count" -gt 0 ]] || return 1
+
+    local main_pid proc_exe
+    main_pid="$(systemctl --user show -p MainPID --value "$unit" 2>/dev/null || true)"
+    if [[ "$main_pid" =~ ^[1-9][0-9]*$ && -e "/proc/$main_pid/exe" ]]; then
+      proc_exe="$(readlink -f "/proc/$main_pid/exe" 2>/dev/null || true)"
+      [[ -n "$proc_exe" && "$proc_exe" == "$PLUGIN_DIR_REAL/bin/"* ]] || return 1
+    fi
+  fi
+
+  return 0
 }
 
 if [[ "${1:-}" != "--yes" && "${1:-}" != "-y" ]]; then
@@ -89,7 +180,8 @@ if [[ "${1:-}" != "--yes" && "${1:-}" != "-y" ]]; then
 fi
 
 # Stop and remove only systemd units owned by this installation. Never delete
-# user-managed drop-in directories (*.d) or units pointing elsewhere.
+# user-managed drop-in directories (*.d) or units whose effective configuration
+# points elsewhere.
 foreign_service=0
 removed_units=()
 for unit in "$SERVICE_NAME" "${LEGACY_SERVICES[@]}"; do
